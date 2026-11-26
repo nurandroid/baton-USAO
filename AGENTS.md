@@ -1,6 +1,8 @@
 # AGENTS.md
 
 Проект «БАТОН» MVP v0.1. Документация и ТЗ — в `docs/`.
+Инженерный стандарт: docs/AI-Assisted-Engineering-Standard.md (v1.2). Другие версии не использовать.
+Временные worktree для ревью удалять после закрытия TASK (git worktree remove).
 
 ## Стек
 - Java 25, Maven (одномодульный проект), JUnit 5.
