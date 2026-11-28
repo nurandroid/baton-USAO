@@ -1,6 +1,7 @@
 # AGENTS.md
 
 Проект «БАТОН» MVP v0.1. Документация и ТЗ — в `docs/`.
+Текущее утверждённое ТЗ находится в [docs/current-task.md](docs/current-task.md).
 Инженерный стандарт: docs/AI-Assisted-Engineering-Standard.md (v1.2). Другие версии не использовать.
 Временные worktree для ревью удалять после закрытия TASK (git worktree remove).
 
