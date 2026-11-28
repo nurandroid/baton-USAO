@@ -47,14 +47,14 @@ class PipelineTest {
                 new String[] {spec.toString(), work.toString()},
                 Sim.answer(answer),
                 sim.out,
-                sim.integrations());
+                sim.integrations(), tmp.resolve("baton.lock"));
     }
 
     // ---------- успех ----------
 
     @Test
     void successfulRunPassesInStrictOrderWithNonBlockingFindingInReport() {
-        sim.plan = new Plan("Шаг 1: создать проект", true, Sim.REQUIRED);
+        sim.plan = new Plan("Шаг 1: создать проект", true, Sim.COMMANDS);
         sim.reviewScript.add(Sim.approve(new Finding("Назвать переменную лучше", false)));
 
         int code = run("да\n");
@@ -438,7 +438,7 @@ class PipelineTest {
     @ParameterizedTest
     @ValueSource(strings = {"", "  "})
     void planWithoutUsableRequiredChecksStopsBeforeApproval(String id) {
-        sim.plan = new Plan("План", false, List.of("compile", id));
+        sim.plan = new Plan("План", false, List.of(Sim.cmd("compile"), Sim.cmd(id)));
         assertEquals(1, run("да\n"));
         assertTrue(sim.output().contains("ОСТАНОВКА на этапе PLAN"));
         assertEquals(0, sim.count("implement"));
@@ -446,7 +446,7 @@ class PipelineTest {
 
     @Test
     void planWithEmptyOrMissingRequiredChecksStops() {
-        sim.plan = new Plan("План", false, List.of());
+        sim.plan = new Plan("План", false, List.<Integrations.CheckCommand>of());
         assertEquals(1, run("да\n"));
         assertEquals(0, sim.count("implement"));
         sim.plan = new Plan("План", false, null);
@@ -501,7 +501,7 @@ class PipelineTest {
         Integrations base = sim.integrations();
         Integrations broken = new Integrations(
                 base.architect(), base.environment(), base.executor(),
-                (Integrations.Checks) dir -> {
+                (Integrations.Checks) (dir, commands) -> {
                     throw new IllegalStateException("сбой запуска");
                 },
                 base.reviewer(), base.fingerprints(), base.evidence());
@@ -550,5 +550,221 @@ class PipelineTest {
         assertEquals(2, code);
         assertTrue(sim.output().contains("Использование"));
         assertEquals(List.of(), sim.log);
+    }
+
+    // ---------- замок и технические остановки (задача 2а) ----------
+
+    Path lockFile() {
+        return tmp.resolve("baton.lock");
+    }
+
+    int runIn(Sim s, Path folder, String answer) {
+        return BatonCli.run(new String[] {spec.toString(), folder.toString()}, Sim.answer(answer), s.out,
+                s.integrations(), lockFile());
+    }
+
+    @Test
+    void secondInstanceWithOtherFolderIsRejectedWhileFirstRunIsActive() {
+        Sim second = new Sim();
+        int[] secondCode = new int[1];
+        sim.duringImplement = () -> secondCode[0] = runIn(second, tmp.resolve("other"), "да\n");
+
+        assertEquals(0, run("да\n"));
+
+        assertEquals(1, secondCode[0]);
+        assertEquals(List.of(), second.log, "второй экземпляр не вызвал ни одного агента");
+        assertTrue(second.output().contains(lockFile().toString()));
+        assertFalse(Files.exists(lockFile()), "после подтверждённого завершения замок снят");
+    }
+
+    @Test
+    void lockIsReleasedAfterConfirmedStop() {
+        sim.executorScript.add(new AgentOutcome(AgentOutcome.Kind.UNABLE, "стоп"));
+        assertEquals(1, run("да\n"));
+        assertFalse(Files.exists(lockFile()));
+    }
+
+    @Test
+    void unconfirmedAgentTerminationKeepsLockUntilManualRemoval() throws IOException {
+        sim.executorScript.add(new AgentOutcome(AgentOutcome.Kind.UNCONFIRMED, "процесс жив?"));
+        assertEquals(1, run("да\n"));
+        assertTrue(Files.exists(lockFile()));
+        assertTrue(sim.output().contains(lockFile().toString()));
+        assertTrue(sim.output().contains("вручную"));
+
+        Sim second = new Sim();
+        assertEquals(1, runIn(second, tmp.resolve("another"), "да\n"));
+        assertEquals(List.of(), second.log);
+        assertTrue(second.output().contains(lockFile().toString()));
+
+        Files.delete(lockFile());
+        Sim third = new Sim();
+        assertEquals(0, runIn(third, tmp.resolve("third"), "да\n"));
+    }
+
+    @Test
+    void unconfirmedCheckTerminationKeepsLockAndStopsBeforeReview() {
+        sim.checkScript.add(List.of(
+                new CheckResult("compile", Status.PASSED, "ok"),
+                new CheckResult("unit-tests", Status.UNCONFIRMED, "процессы живы")));
+        assertEquals(1, run("да\n"));
+        assertTrue(Files.exists(lockFile()));
+        assertEquals(0, sim.count("fix"));
+        assertEquals(0, sim.count("review"));
+        assertEquals(0, sim.count("save"));
+    }
+
+    @Test
+    void technicalErrorStatusStopsWithoutFixReviewOrPass() {
+        sim.checkScript.add(List.of(
+                new CheckResult("compile", Status.ERROR, "таймаут"),
+                new CheckResult("unit-tests", Status.SKIPPED, "не выполнена")));
+        assertEquals(1, run("да\n"));
+        assertEquals(0, sim.count("fix"));
+        assertEquals(0, sim.count("review"));
+        assertFalse(sim.output().contains("PASS"));
+        assertFalse(Files.exists(lockFile()), "подтверждённая техническая остановка снимает замок");
+    }
+
+    @Test
+    void skippedCommandAfterFixIsTechnicalStopWithoutSecondFix() {
+        sim.checkScript.add(Sim.failing("unit-tests"));
+        sim.checkScript.add(List.of(
+                new CheckResult("compile", Status.PASSED, "ok"),
+                new CheckResult("unit-tests", Status.SKIPPED, "пропущена")));
+        assertEquals(1, run("да\n"));
+        assertEquals(1, sim.count("fix"));
+        assertEquals(0, sim.count("review"));
+    }
+
+    @Test
+    void stopAfterApprovalSavesStoppedEvidenceButEarlyRefusalDoesNot() {
+        sim.executorScript.add(new AgentOutcome(AgentOutcome.Kind.UNABLE, "нет доступа"));
+        assertEquals(1, run("да\n"));
+        assertEquals(1, sim.stoppedCalls.size());
+        assertEquals(Stage.EXECUTE, sim.stoppedCalls.get(0).stage());
+        assertTrue(sim.stoppedCalls.get(0).reason().contains("нет доступа"));
+        assertTrue(sim.stoppedCalls.get(0).plan() != null);
+
+        Sim early = new Sim();
+        assertEquals(1, runIn(early, tmp.resolve("early"), "нет\n"));
+        assertEquals(0, early.stoppedCalls.size());
+    }
+
+    @Test
+    void commandsFromPlanAreShownWithTimeoutAtApproval() {
+        run("да\n");
+        assertTrue(sim.output().contains("tool-compile verify"));
+        assertTrue(sim.output().contains("30 с"));
+    }
+
+    @Test
+    void sameCommandSetIsPassedToEveryCycle() {
+        java.util.List<java.util.List<Integrations.CheckCommand>> seen = new java.util.ArrayList<>();
+        Integrations base = sim.integrations();
+        Integrations spy = new Integrations(base.architect(), base.environment(), base.executor(),
+                (dir, commands) -> {
+                    seen.add(commands);
+                    return seen.size() == 1 ? Sim.failing("unit-tests") : Sim.allPass();
+                },
+                base.reviewer(), base.fingerprints(), base.evidence());
+        int code = BatonCli.run(new String[] {spec.toString(), work.toString()}, Sim.answer("да\n"), sim.out,
+                spy, lockFile());
+        assertEquals(0, code);
+        assertEquals(2, seen.size());
+        assertEquals(Sim.COMMANDS, seen.get(0));
+        assertEquals(Sim.COMMANDS, seen.get(1));
+    }
+
+    // ---------- замечания 3 и 4: команды плана и журналы циклов ----------
+
+    @Test
+    void commandLineDistinguishesOneArgumentWithSpaceFromTwoArguments() {
+        Integrations.CheckCommand one = new Integrations.CheckCommand("one", "tool", List.of("a b"),
+                java.time.Duration.ofSeconds(1));
+        Integrations.CheckCommand two = new Integrations.CheckCommand("two", "tool", List.of("a", "b"),
+                java.time.Duration.ofSeconds(1));
+        assertEquals("tool \"a b\"", one.commandLine());
+        assertEquals("tool a b", two.commandLine());
+        sim.plan = new Plan("План", false, List.of(one, two));
+        sim.checkScript.add(List.of(new CheckResult("one", Status.PASSED, "ok"),
+                new CheckResult("two", Status.PASSED, "ok")));
+        run("да\n");
+        assertTrue(sim.output().contains("tool \"a b\""));
+        assertTrue(sim.output().contains("tool a b"));
+    }
+
+    @Test
+    void approvedCommandsAreImmutableAndIndependentOfCallersLists() {
+        List<String> args = new java.util.ArrayList<>(List.of("verify"));
+        Integrations.CheckCommand c = new Integrations.CheckCommand("v", "tool", args, java.time.Duration.ofSeconds(1));
+        List<Integrations.CheckCommand> list = new java.util.ArrayList<>(List.of(c));
+        Plan plan = new Plan("План", false, list);
+        args.add("--skip-tests");
+        list.clear();
+        assertEquals(List.of("verify"), c.args());
+        assertEquals(1, plan.checks().size());
+        org.junit.jupiter.api.Assertions.assertThrows(UnsupportedOperationException.class, () -> c.args().add("x"));
+        org.junit.jupiter.api.Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> plan.checks().clear());
+    }
+
+    @Test
+    void sameApprovedCommandsAreShownExecutedAndSaved() {
+        java.util.List<List<Integrations.CheckCommand>> seen = new java.util.ArrayList<>();
+        Integrations base = sim.integrations();
+        Integrations spy = new Integrations(base.architect(), base.environment(), base.executor(),
+                (dir, commands) -> {
+                    seen.add(commands);
+                    return seen.size() == 1 ? Sim.failing("unit-tests") : Sim.allPass();
+                },
+                base.reviewer(), base.fingerprints(), base.evidence());
+        assertEquals(0, BatonCli.run(new String[] {spec.toString(), work.toString()}, Sim.answer("да\n"), sim.out,
+                spy, lockFile()));
+        assertEquals(sim.plan.checks(), seen.get(0));
+        assertEquals(sim.plan.checks(), seen.get(1));
+        assertEquals(sim.plan.checks(), sim.savedEvidence.get(0).plan().checks());
+        for (Integrations.CheckCommand c : sim.plan.checks()) {
+            assertTrue(sim.output().contains(c.commandLine()));
+        }
+    }
+
+    @Test
+    void evidenceKeepsResultsOfEveryCycle() {
+        sim.checkScript.add(Sim.failing("unit-tests"));
+        assertEquals(0, run("да\n"));
+        List<Integrations.Cycle> cycles = sim.savedEvidence.get(0).cycles();
+        assertEquals(2, cycles.size());
+        assertEquals(1, cycles.get(0).number());
+        assertTrue(cycles.get(0).results().stream().anyMatch(r -> r.status() == Status.FAILED));
+        assertTrue(cycles.get(1).results().stream().allMatch(r -> r.status() == Status.PASSED));
+    }
+
+    @Test
+    void technicalStopKeepsAvailableResultsOfAllCycles() {
+        sim.checkScript.add(Sim.failing("unit-tests"));
+        sim.checkScript.add(List.of(new CheckResult("compile", Status.PASSED, "ok"),
+                new CheckResult("unit-tests", Status.ERROR, "таймаут")));
+        assertEquals(1, run("да\n"));
+        List<Integrations.Cycle> cycles = sim.stoppedCalls.get(0).cycles();
+        assertEquals(2, cycles.size());
+        assertEquals(Status.ERROR, cycles.get(1).results().get(1).status());
+    }
+
+    @Test
+    void timeoutAbove24HoursIsRejectedInPlan() {
+        sim.plan = new Plan("План", false, List.of(new Integrations.CheckCommand("v", "tool", List.of(),
+                java.time.Duration.ofHours(25))));
+        assertEquals(1, run("да\n"));
+        assertTrue(sim.output().contains("ОСТАНОВКА на этапе PLAN"));
+        assertEquals(0, sim.count("implement"));
+    }
+
+    @Test
+    void unconfirmedChecksPrintLockPathAndKeepIt() {
+        sim.checkScript.add(List.of(new CheckResult("compile", Status.PASSED, "ok"),
+                new CheckResult("unit-tests", Status.UNCONFIRMED, "процессы живы")));
+        run("да\n");
+        assertTrue(sim.output().contains("Замок оставлен: " + lockFile()));
     }
 }

@@ -4,6 +4,7 @@ import baton.pipeline.Integrations.AgentOutcome;
 import baton.pipeline.Integrations.Artifact;
 import baton.pipeline.Integrations.CheckResult;
 import baton.pipeline.Integrations.Defect;
+import baton.pipeline.Integrations.Evidence;
 import baton.pipeline.Integrations.Finding;
 import baton.pipeline.Integrations.Plan;
 import baton.pipeline.Integrations.Review;
@@ -27,11 +28,16 @@ import java.util.function.IntFunction;
 final class Sim {
 
     static final List<String> REQUIRED = List.of("compile", "unit-tests");
+    static final List<Integrations.CheckCommand> COMMANDS = REQUIRED.stream().map(Sim::cmd).toList();
+
+    static Integrations.CheckCommand cmd(String id) {
+        return new Integrations.CheckCommand(id, "tool-" + id, List.of("verify"), java.time.Duration.ofSeconds(30));
+    }
 
     final List<String> log = new ArrayList<>();
     final List<List<Defect>> fixCalls = new ArrayList<>();
 
-    Plan plan = new Plan("Шаг 1: создать проект", false, REQUIRED);
+    Plan plan = new Plan("Шаг 1: создать проект", false, COMMANDS);
     List<String> envProblems = List.of();
     final Deque<AgentOutcome> executorScript = new LinkedList<>();
     final Deque<List<CheckResult>> checkScript = new LinkedList<>();
@@ -40,6 +46,9 @@ final class Sim {
     Set<Artifact> receipt = EnumSet.allOf(Artifact.class);
     boolean storeThrows;
     int fingerprintCalls;
+    final List<Integrations.StoppedEvidence> stoppedCalls = new ArrayList<>();
+    final List<Evidence> savedEvidence = new ArrayList<>();
+    Runnable duringImplement = () -> { };
 
     final ByteArrayOutputStream outBuffer = new ByteArrayOutputStream();
     final PrintStream out = new PrintStream(outBuffer, true, StandardCharsets.UTF_8);
@@ -84,6 +93,7 @@ final class Sim {
                     @Override
                     public AgentOutcome implement(Path dir, String spec, Plan p) throws IOException {
                         log.add("implement");
+                        duringImplement.run();
                         Files.writeString(dir.resolve("partial.txt"), "работа исполнителя");
                         return executorScript.isEmpty() ? AgentOutcome.done() : executorScript.poll();
                     }
@@ -95,7 +105,7 @@ final class Sim {
                         return executorScript.isEmpty() ? AgentOutcome.done() : executorScript.poll();
                     }
                 },
-                dir -> {
+                (dir, commands) -> {
                     log.add("checks");
                     return checkScript.isEmpty() ? allPass() : checkScript.poll();
                 },
@@ -107,12 +117,22 @@ final class Sim {
                     log.add("fingerprint");
                     return fingerprint.apply(++fingerprintCalls);
                 },
-                (dir, evidence) -> {
-                    log.add("save");
-                    if (storeThrows) {
-                        throw new IOException("диск недоступен");
+                new Integrations.EvidenceStore() {
+                    @Override
+                    public Set<Artifact> save(Path dir, Evidence evidence) throws IOException {
+                        log.add("save");
+                        savedEvidence.add(evidence);
+                        if (storeThrows) {
+                            throw new IOException("диск недоступен");
+                        }
+                        return receipt;
                     }
-                    return receipt;
+
+                    @Override
+                    public void saveStopped(Path dir, Integrations.StoppedEvidence stopped) {
+                        log.add("saveStopped");
+                        stoppedCalls.add(stopped);
+                    }
                 });
     }
 

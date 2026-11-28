@@ -1,0 +1,219 @@
+package baton.proc;
+
+import baton.proc.ProcessResult.Outcome;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.Reader;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+
+/**
+ * Общий запускатель внешних команд. Всегда подтверждает остановку всего дерева процессов:
+ * быстрый выход родителя не считается подтверждением остановки потомков.
+ */
+public final class ProcessRunner {
+
+    private static final int MAX_CAPTURE = 256 * 1024;
+    private static final long POLL_MS = 20;
+
+    private final TreeKiller killer;
+    private final Duration confirmTimeout;
+    private final LongSupplier clock;
+
+    public ProcessRunner() {
+        this(TreeKiller.platform(), Duration.ofSeconds(10));
+    }
+
+    public ProcessRunner(TreeKiller killer, Duration confirmTimeout) {
+        this(killer, confirmTimeout, System::nanoTime);
+    }
+
+    /** Часы подменяются только в испытаниях. */
+    ProcessRunner(TreeKiller killer, Duration confirmTimeout, LongSupplier clock) {
+        this.killer = killer;
+        this.confirmTimeout = confirmTimeout;
+        this.clock = clock;
+    }
+
+    /** Выход после срока не считается успешным, даже если код 0. */
+    static Outcome settle(Outcome loopOutcome, long elapsedNanos, long timeoutNanos) {
+        return loopOutcome == Outcome.EXITED && elapsedNanos > timeoutNanos ? Outcome.TIMED_OUT : loopOutcome;
+    }
+
+    public ProcessResult run(ProcessRequest req, CancelToken cancel) {
+        long timeoutNanos;
+        try {
+            if (req.timeout() == null || req.timeout().isZero() || req.timeout().isNegative()) {
+                throw new ArithmeticException("не задан");
+            }
+            timeoutNanos = req.timeout().toNanos();
+        } catch (ArithmeticException e) {
+            return new ProcessResult(Outcome.START_FAILED, -1, "", "", true, List.of(),
+                    "некорректный таймаут: " + req.timeout() + "; процесс не запущен");
+        }
+        Process process;
+        try {
+            List<String> command = new ArrayList<>();
+            command.add(req.executable());
+            command.addAll(req.args());
+            process = new ProcessBuilder(command).directory(req.workDir().toFile()).start();
+        } catch (IOException | RuntimeException e) {
+            return new ProcessResult(Outcome.START_FAILED, -1, "", "", true, List.of(),
+                    "не удалось запустить: " + e.getMessage());
+        }
+
+        Set<ProcessHandle> tracked = ConcurrentHashMap.newKeySet();
+        tracked.add(process.toHandle());
+        Capture out = new Capture(process.getInputStream());
+        Capture err = new Capture(process.getErrorStream());
+        Thread outThread = null;
+        Thread errThread = null;
+
+        Outcome outcome;
+        String failure = "";
+        long start = clock.getAsLong();
+        try {
+            outThread = Thread.ofVirtual().start(out);
+            errThread = Thread.ofVirtual().start(err);
+            feed(process.getOutputStream(), req.stdin());
+            while (true) {
+                if (process.waitFor(POLL_MS, TimeUnit.MILLISECONDS)) {
+                    outcome = Outcome.EXITED;
+                    break;
+                }
+                track(tracked, process);
+                if (cancel != null && cancel.isCancelled()) {
+                    outcome = Outcome.CANCELLED;
+                    break;
+                }
+                if (clock.getAsLong() - start >= timeoutNanos) {
+                    outcome = Outcome.TIMED_OUT;
+                    break;
+                }
+            }
+            outcome = settle(outcome, clock.getAsLong() - start, timeoutNanos);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            outcome = Outcome.CANCELLED;
+        } catch (RuntimeException e) {
+            outcome = Outcome.ERROR;
+            failure = "сбой во время ожидания процесса: " + e;
+        }
+
+        track(tracked, process);
+        List<ProcessHandle> survivors = alive(tracked);
+        if (!survivors.isEmpty()) {
+            try {
+                killer.kill(survivors);
+            } catch (RuntimeException e) {
+                failure += " сбой остановки: " + e;
+            }
+        }
+
+        long confirmDeadline = System.nanoTime() + confirmTimeout.toNanos();
+        while (true) {
+            for (ProcessHandle h : alive(tracked)) {
+                h.descendants().forEach(tracked::add);
+            }
+            survivors = alive(tracked);
+            if (survivors.isEmpty() || System.nanoTime() >= confirmDeadline) {
+                break;
+            }
+            sleep();
+        }
+        boolean confirmed = survivors.isEmpty();
+        join(outThread, confirmed ? 5000 : 500);
+        join(errThread, confirmed ? 5000 : 500);
+
+        int code = (outcome == Outcome.EXITED || outcome == Outcome.TIMED_OUT) && !process.isAlive()
+                ? process.exitValue() : -1;
+        List<Long> pids = survivors.stream().map(ProcessHandle::pid).toList();
+        String detail = (failure.strip() + (confirmed ? "" : " не подтверждена остановка процессов: " + pids)).strip();
+        return new ProcessResult(outcome, code, out.text(), err.text(), confirmed, pids, detail);
+    }
+
+    private static void track(Set<ProcessHandle> tracked, Process process) {
+        try {
+            process.toHandle().descendants().forEach(tracked::add);
+        } catch (RuntimeException ignored) {
+            // моментальный снимок может не получиться; повторим на следующем шаге
+        }
+    }
+
+    private static List<ProcessHandle> alive(Set<ProcessHandle> tracked) {
+        return tracked.stream().filter(ProcessHandle::isAlive).toList();
+    }
+
+    private static void feed(OutputStream stdin, String text) {
+        Thread.ofVirtual().start(() -> {
+            try (stdin) {
+                if (text != null) {
+                    stdin.write(text.getBytes(StandardCharsets.UTF_8));
+                }
+            } catch (IOException ignored) {
+                // процесс мог завершиться, не прочитав stdin
+            }
+        });
+    }
+
+    private static void sleep() {
+        try {
+            Thread.sleep(POLL_MS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void join(Thread t, long ms) {
+        if (t == null) {
+            return;
+        }
+        try {
+            t.join(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Читает поток целиком в UTF-8, сохраняя не более предела символов. */
+    private static final class Capture implements Runnable {
+        private final InputStream in;
+        private final StringBuilder text = new StringBuilder();
+        private boolean truncated;
+
+        Capture(InputStream in) {
+            this.in = in;
+        }
+
+        @Override
+        public void run() {
+            try (Reader r = new InputStreamReader(in, StandardCharsets.UTF_8)) {
+                char[] buf = new char[8192];
+                int n;
+                while ((n = r.read(buf)) >= 0) {
+                    synchronized (this) {
+                        int room = MAX_CAPTURE - text.length();
+                        if (room > 0) {
+                            text.append(buf, 0, Math.min(n, room));
+                        }
+                        truncated |= n > room;
+                    }
+                }
+            } catch (IOException ignored) {
+                // поток закрыт остановкой процесса
+            }
+        }
+
+        synchronized String text() {
+            return truncated ? text + "\n[вывод усечён]" : text.toString();
+        }
+    }
+}

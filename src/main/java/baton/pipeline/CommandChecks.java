@@ -1,0 +1,150 @@
+package baton.pipeline;
+
+import baton.pipeline.Integrations.CheckCommand;
+import baton.pipeline.Integrations.CheckResult;
+import baton.pipeline.Integrations.Status;
+import baton.proc.CancelToken;
+import baton.proc.ProcessRequest;
+import baton.proc.ProcessResult;
+import baton.proc.ProcessRunner;
+import baton.tree.TreeCopy;
+import baton.tree.TreeException;
+import baton.tree.TreeSnapshot;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * Выполняет команды проверок из утверждённого плана в одной свежей временной копии на цикл.
+ * Успех команды — только код 0. Исходные элементы копии после каждой команды сверяются с оригиналом.
+ */
+public final class CommandChecks implements Integrations.Checks {
+
+    private static final int TAIL = 4000;
+
+    private final ProcessRunner runner;
+    private final Path tempBase;
+    private final CancelToken cancel;
+    private final CheckJournal journal;
+    private int cycle;
+
+    public CommandChecks(ProcessRunner runner, Path tempBase, CancelToken cancel, CheckJournal journal) {
+        this.runner = runner;
+        this.tempBase = tempBase;
+        this.cancel = cancel;
+        this.journal = journal;
+    }
+
+    @Override
+    public List<CheckResult> run(Path dir, List<CheckCommand> commands) throws IOException, TreeException {
+        int cycleNumber = ++cycle;
+        TreeSnapshot original = TreeSnapshot.of(dir);
+        Path copy = Files.createTempDirectory(tempBase, "baton-copy-");
+        boolean keep = false;
+        try {
+            TreeCopy.copy(dir, copy);
+            if (!TreeSnapshot.of(copy).fingerprint().equals(original.fingerprint())) {
+                throw new TreeException("копия не совпала с оригиналом", copy);
+            }
+            List<CheckResult> results = new ArrayList<>();
+            boolean technicalStop = false;
+            for (CheckCommand command : commands) {
+                if (technicalStop) {
+                    CheckResult skipped = new CheckResult(command.id(), Status.SKIPPED,
+                            "не выполнена из-за предыдущей технической остановки", command.commandLine(),
+                            null, "", "");
+                    results.add(skipped);
+                    try {
+                        journal.append(dir, cycleNumber, skipped);
+                    } catch (IOException | RuntimeException e) {
+                        if (!keep) {
+                            throw e;
+                        }
+                        // неподтверждённая остановка важнее сбоя записи: замок должен остаться
+                    }
+                    continue;
+                }
+                CheckResult result = execute(command, copy, original);
+                if (result.status() == Status.UNCONFIRMED) {
+                    keep = true; // фиксируется до записи журнала
+                }
+                try {
+                    journal.append(dir, cycleNumber, result);
+                } catch (IOException | RuntimeException e) {
+                    if (result.status() != Status.UNCONFIRMED) {
+                        throw e;
+                    }
+                    // неподтверждённая остановка важнее сбоя записи: замок должен остаться
+                    result = new CheckResult(result.name(), result.status(),
+                            result.details() + " (журнал недоступен: " + e.getMessage() + ")", result.command(),
+                            result.exitCode(), result.stdout(), result.stderr());
+                }
+                results.add(result);
+                if (result.status() == Status.ERROR || result.status() == Status.UNCONFIRMED) {
+                    technicalStop = true;
+                }
+            }
+            return results;
+        } finally {
+            if (!keep) {
+                TreeCopy.deleteRecursively(copy);
+            }
+        }
+    }
+
+    private CheckResult execute(CheckCommand command, Path copy, TreeSnapshot original) {
+        ProcessResult r = runner.run(new ProcessRequest(resolve(command.executable(), copy), command.args(),
+                copy, null, command.timeout()), cancel);
+        String line = command.commandLine();
+        if (!r.terminationConfirmed()) {
+            return result(command, Status.UNCONFIRMED, r.detail(), line, null, r);
+        }
+        switch (r.outcome()) {
+            case START_FAILED:
+                return result(command, Status.ERROR, r.detail(), line, null, r);
+            case TIMED_OUT:
+                return result(command, Status.ERROR, "таймаут " + command.timeout().toSeconds() + " с", line, null, r);
+            case CANCELLED:
+                return result(command, Status.ERROR, "отмена", line, null, r);
+            case ERROR:
+                return result(command, Status.ERROR, r.detail(), line, null, r);
+            default:
+                break;
+        }
+        Optional<String> violation = original.firstViolationIn(copy);
+        if (violation.isPresent()) {
+            return result(command, Status.ERROR, "команда повредила исходные элементы копии: "
+                    + violation.get(), line, r.exitCode(), r);
+        }
+        if (r.exitCode() == 0) {
+            return result(command, Status.PASSED, "код 0", line, 0, r);
+        }
+        return result(command, Status.FAILED, "код " + r.exitCode() + "; вывод: " + tail(r), line, r.exitCode(), r);
+    }
+
+    private static CheckResult result(CheckCommand c, Status status, String details, String line, Integer code,
+                                      ProcessResult r) {
+        return new CheckResult(c.id(), status, details, line, code, r.stdout(), r.stderr());
+    }
+
+    private static String tail(ProcessResult r) {
+        String all = (r.stdout() + "\n" + r.stderr()).strip();
+        return all.length() <= TAIL ? all : "…" + all.substring(all.length() - TAIL);
+    }
+
+    /** Относительный путь с разделителем или файл в корне копии разрешается относительно копии. */
+    private static String resolve(String executable, Path copy) {
+        Path candidate = copy.resolve(executable);
+        try {
+            if (!Path.of(executable).isAbsolute() && Files.isRegularFile(candidate)) {
+                return candidate.toString();
+            }
+        } catch (RuntimeException ignored) {
+            // некорректное имя файла: оставим как есть, запуск сообщит о сбое
+        }
+        return executable;
+    }
+}

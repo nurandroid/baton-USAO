@@ -2,16 +2,20 @@ package baton.pipeline;
 
 import baton.pipeline.Integrations.AgentOutcome;
 import baton.pipeline.Integrations.Artifact;
+import baton.pipeline.Integrations.CheckCommand;
 import baton.pipeline.Integrations.CheckResult;
+import baton.pipeline.Integrations.Cycle;
 import baton.pipeline.Integrations.Defect;
 import baton.pipeline.Integrations.Evidence;
 import baton.pipeline.Integrations.Finding;
 import baton.pipeline.Integrations.Plan;
 import baton.pipeline.Integrations.Review;
 import baton.pipeline.Integrations.Source;
+import baton.pipeline.Integrations.StoppedEvidence;
 import baton.pipeline.Integrations.Status;
 import baton.pipeline.Integrations.Unavailable;
 import baton.pipeline.Integrations.Verdict;
+import baton.proc.RunLock;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -21,6 +25,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -34,49 +39,103 @@ public final class Pipeline {
     /** Общий лимит исправлений на всю задачу. */
     static final int MAX_FIX_ROUNDS = 2;
 
+    /** Предел таймаута команды из плана. */
+    static final java.time.Duration MAX_TIMEOUT = java.time.Duration.ofHours(24);
+
     private final Integrations in;
     private final BufferedReader input;
     private final PrintStream out;
     private final List<String> work = new ArrayList<>();
     private int fixRounds;
     private boolean dirCreated;
-    private List<String> requiredAtStart;
+    private List<CheckCommand> commandsAtStart;
+    private final Path lockFile;
+    private RunLock lock;
+    private Plan approvedPlan;
+    private final List<Cycle> cycles = new ArrayList<>();
+    private Review lastReview;
+    private String lastFingerprint;
     private String reviewedFingerprint;
     private final List<Finding> nonBlocking = new ArrayList<>();
 
-    public Pipeline(Integrations integrations, InputStream input, PrintStream out) {
+    public Pipeline(Integrations integrations, InputStream input, PrintStream out, Path lockFile) {
+        this.lockFile = lockFile;
         this.in = integrations;
         this.input = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
         this.out = out;
     }
 
     public RunResult run(Path specFile, Path dir) {
+        boolean clean = false;
         try {
             RunResult result = execute(specFile, dir);
             printReport(result);
+            clean = true;
             return result;
         } catch (Stop stop) {
             out.println("ОСТАНОВКА на этапе " + stop.stage + " (" + stop.stage.title() + "): " + stop.getMessage());
             out.println("Выполнено: " + (work.isEmpty() ? "ничего" : String.join("; ", work)));
             if (dirCreated) {
                 out.println("Файлы частичного результата сохранены в папке запуска.");
+                saveStopped(dir, stop);
             }
+            clean = true;
             return new RunResult(false, stop.stage, stop.getMessage(), List.copyOf(work));
+        } finally {
+            finishLock(clean);
         }
     }
 
-    private RunResult execute(Path specFile, Path dir) {
+    private void saveStopped(Path dir, Stop stop) {
+        try {
+            in.evidence().saveStopped(dir, new StoppedEvidence(approvedPlan, lastFingerprint, List.copyOf(cycles),
+                    lastReview, stop.stage, stop.getMessage(), List.copyOf(work)));
+        } catch (Exception e) {
+            out.println("Не удалось сохранить доказательства остановки: " + e.getMessage());
+        }
+    }
+
+    private void finishLock(boolean clean) {
+        if (lock == null) {
+            return;
+        }
+        if (!clean) {
+            lock.markUnconfirmed();
+        }
+        if (!lock.release()) {
+            out.println("Замок оставлен: " + lock.path());
+            out.println("Удалите файл вручную только после проверки, что внешних процессов этого прогона,"
+                    + " включая дочерние, больше нет. Пока файл существует, новый запуск невозможен.");
+        }
+    }
+
+    private void acquireLock(Path dir) {
+        try {
+            lock = RunLock.acquire(lockFile, dir.toString());
+        } catch (RunLock.Held held) {
+            throw new Stop(Stage.LOCK, held.getMessage());
+        } catch (IOException e) {
+            throw new Stop(Stage.LOCK, "не удалось занять замок " + lockFile + ": " + e.getMessage());
+        }
+    }
+
+    private RunResult execute
+(Path specFile, Path dir) {
         stage(Stage.INTAKE);
         String spec = readSpec(specFile);
         requireNewOrEmpty(dir);
+
+        stage(Stage.LOCK);
+        acquireLock(dir);
 
         stage(Stage.PLAN);
         Plan plan = call(Stage.PLAN, "архитектор", () -> in.architect().plan(spec));
         if (plan == null || plan.text() == null || plan.text().isBlank()) {
             throw new Stop(Stage.PLAN, "архитектор не вернул план");
         }
-        validateRequiredChecks(plan);
-        requiredAtStart = List.copyOf(plan.requiredChecks());
+        validateCommands(plan);
+        commandsAtStart = List.copyOf(plan.checks());
+        approvedPlan = plan;
         work.add("план получен");
 
         stage(Stage.ENVIRONMENT);
@@ -92,7 +151,10 @@ public final class Pipeline {
         stage(Stage.APPROVAL);
         out.println("План:");
         out.println(plan.text());
-        out.println("Обязательные проверки: " + String.join(", ", requiredAtStart));
+        out.println("Обязательные проверки (команды):");
+        for (CheckCommand c : commandsAtStart) {
+            out.println("  " + c.id() + ": " + c.commandLine() + " [таймаут " + c.timeout().toSeconds() + " с]");
+        }
         if (plan.externalReviewRecommended()) {
             out.println("Отметка архитектора: требуется внешнее ревью плана до утверждения.");
         }
@@ -138,11 +200,13 @@ public final class Pipeline {
                 throw new Stop(Stage.REVIEW, "отпечаток исходного дерева изменился перед ревью");
             }
             reviewedFingerprint = beforeReview;
+            lastFingerprint = beforeReview;
             stage(Stage.REVIEW);
             review = call(Stage.REVIEW, "ревьюер", () -> in.reviewer().review(dir));
             if (!beforeReview.equals(fingerprint(Stage.REVIEW, dir))) {
                 throw new Stop(Stage.REVIEW, "отпечаток исходного дерева изменился во время ревью");
             }
+            lastReview = review;
             validate(review);
             review.findings().stream().filter(f -> !f.blocking()).forEach(nonBlocking::add);
             if (review.verdict() == Verdict.APPROVED) {
@@ -157,7 +221,8 @@ public final class Pipeline {
         }
 
         stage(Stage.SAVE);
-        Evidence evidence = new Evidence(checks, review);
+        List<String> report = buildReport(review);
+        Evidence evidence = new Evidence(approvedPlan, reviewedFingerprint, List.copyOf(cycles), review, report);
         Set<Artifact> saved = call(Stage.SAVE, "сохранение результатов", () -> in.evidence().save(dir, evidence));
         Set<Artifact> missing = EnumSet.allOf(Artifact.class);
         if (saved != null) {
@@ -172,13 +237,17 @@ public final class Pipeline {
         work.add("результаты сохранены");
         stage(Stage.DONE);
 
+        return new RunResult(true, Stage.DONE, "PASS", buildReport(review));
+    }
+
+    private List<String> buildReport(Review review) {
         List<String> report = new ArrayList<>(work);
         report.add("исправлений использовано: " + fixRounds + " из " + MAX_FIX_ROUNDS);
         report.add("заключение ревью: " + review.conclusion());
         for (Finding f : nonBlocking) {
             report.add("неблокирующее замечание: " + f.text());
         }
-        return new RunResult(true, Stage.DONE, "PASS", report);
+        return report;
     }
 
     private void printReport(RunResult result) {
@@ -203,10 +272,31 @@ public final class Pipeline {
         return text;
     }
 
-    private void validateRequiredChecks(Plan plan) {
-        List<String> ids = plan.requiredChecks();
-        if (ids == null || ids.isEmpty() || ids.stream().anyMatch(id -> id == null || id.isBlank())) {
-            throw new Stop(Stage.PLAN, "в плане нет корректного набора обязательных проверок");
+    private void validateCommands(Plan plan) {
+        List<CheckCommand> cmds = plan.checks();
+        String problem = null;
+        if (cmds == null || cmds.isEmpty()) {
+            problem = "в плане нет команд обязательных проверок";
+        } else {
+            Set<String> ids = new HashSet<>();
+            for (CheckCommand c : cmds) {
+                if (c == null || c.id() == null || c.id().isBlank() || !ids.add(c.id())) {
+                    problem = "идентификатор команды пуст или повторяется";
+                } else if (c.executable() == null || c.executable().isBlank()) {
+                    problem = "у команды " + c.id() + " нет исполняемого файла";
+                } else if (c.args() == null || c.args().stream().anyMatch(a -> a == null)) {
+                    problem = "у команды " + c.id() + " некорректные аргументы";
+                } else if (c.timeout() == null || c.timeout().isZero() || c.timeout().isNegative()
+                        || c.timeout().compareTo(MAX_TIMEOUT) > 0) {
+                    problem = "у команды " + c.id() + " таймаут не задан или больше " + MAX_TIMEOUT.toHours() + " ч";
+                }
+                if (problem != null) {
+                    break;
+                }
+            }
+        }
+        if (problem != null) {
+            throw new Stop(Stage.PLAN, "некорректный набор обязательных проверок: " + problem);
         }
     }
 
@@ -246,30 +336,42 @@ public final class Pipeline {
     }
 
     private List<CheckResult> runChecks(Path dir) {
-        List<String> required = requiredAtStart;
-        List<CheckResult> results = call(Stage.CHECKS, "проверки", () -> in.checks().run(dir));
-        if (required == null || required.isEmpty() || results == null) {
+        List<CheckCommand> commands = commandsAtStart;
+        List<CheckResult> results = call(Stage.CHECKS, "проверки", () -> in.checks().run(dir, commands));
+        if (results == null) {
             throw new Stop(Stage.CHECKS, "недостаточно доказательств: нет результатов обязательных проверок");
         }
+        List<CheckResult> current = results.stream().filter(r -> r != null).toList();
+        cycles.add(new Cycle(cycles.size() + 1, current));
+        for (CheckResult r : current) {
+            if (r.status() == Status.UNCONFIRMED) {
+                lock.markUnconfirmed();
+                throw new Stop(Stage.CHECKS, "завершение процессов проверки не подтверждено: " + r.name()
+                        + " — " + r.details());
+            }
+            if (r.status() == Status.ERROR) {
+                throw new Stop(Stage.CHECKS, "техническая остановка проверки " + r.name() + ": " + r.details());
+            }
+        }
         Set<String> notProven = new LinkedHashSet<>();
-        for (String name : required) {
+        for (CheckCommand c : commands) {
             boolean passed = false;
             boolean failed = false;
-            for (CheckResult r : results) {
-                if (r != null && name != null && name.equals(r.name())) {
+            for (CheckResult r : current) {
+                if (c.id().equals(r.name())) {
                     passed |= r.status() == Status.PASSED;
                     failed |= r.status() == Status.FAILED;
                 }
             }
-            if (name == null || (!passed && !failed)) {
-                notProven.add(name);
+            if (!passed && !failed) {
+                notProven.add(c.id());
             }
         }
         if (!notProven.isEmpty()) {
             throw new Stop(Stage.CHECKS,
                     "недостаточно доказательств: проверка пропущена или без результата: " + notProven);
         }
-        return results.stream().filter(r -> r != null).toList();
+        return current;
     }
 
     private void validate(Review review) {
@@ -327,7 +429,10 @@ public final class Pipeline {
             case QUESTION -> throw new Stop(stage, "существенный вопрос: " + msg
                     + ". Уточните ТЗ и начните новый запуск в новой или другой пустой папке.");
             case CANCELLED -> throw new Stop(stage, "отмена: " + msg);
-            case UNCONFIRMED -> throw new Stop(stage, "завершение внешнего вызова не подтверждено: " + msg);
+            case UNCONFIRMED -> {
+                lock.markUnconfirmed();
+                throw new Stop(stage, "завершение внешнего вызова не подтверждено: " + msg);
+            }
         }
     }
 
