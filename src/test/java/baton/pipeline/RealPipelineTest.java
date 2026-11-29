@@ -34,8 +34,13 @@ import org.junit.jupiter.api.io.TempDir;
 /** Конвейер с реальными командами, копией, SHA-256 и доказательствами на диске; агенты — имитации. */
 class RealPipelineTest {
 
-    @TempDir
+    /** Вне @TempDir: Windows может ещё держать папку после остановки процессов, удаление — с повторами. */
     Path tmp;
+
+    @org.junit.jupiter.api.AfterEach
+    void deleteTmp() {
+        baton.proc.TestFiles.deleteWithRetry(tmp);
+    }
 
     Path spec;
     Path lock;
@@ -57,6 +62,7 @@ class RealPipelineTest {
 
     @BeforeEach
     void setUp() throws IOException {
+        tmp = Files.createTempDirectory("baton-test-");
         spec = tmp.resolve("task.md");
         Files.writeString(spec, "ТЗ: утилита");
         lock = tmp.resolve("baton.lock");

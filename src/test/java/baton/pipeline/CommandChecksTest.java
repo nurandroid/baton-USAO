@@ -26,8 +26,13 @@ import org.junit.jupiter.api.io.TempDir;
 
 class CommandChecksTest {
 
-    @TempDir
+    /** Вне @TempDir: Windows может ещё держать папку после остановки процессов, удаление — с повторами. */
     Path tmp;
+
+    @org.junit.jupiter.api.AfterEach
+    void deleteTmp() {
+        baton.proc.TestFiles.deleteWithRetry(tmp);
+    }
 
     Path proto;
     Path tempBase;
@@ -37,6 +42,7 @@ class CommandChecksTest {
 
     @BeforeEach
     void setUp() throws IOException {
+        tmp = Files.createTempDirectory("baton-test-");
         proto = Files.createDirectories(tmp.resolve("proto"));
         Files.createDirectories(proto.resolve("src"));
         Files.writeString(proto.resolve("src/A.java"), "class A {}");

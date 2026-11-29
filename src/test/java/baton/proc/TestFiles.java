@@ -11,7 +11,7 @@ public final class TestFiles {
     }
 
     public static void deleteWithRetry(Path dir) {
-        for (int i = 0; i < 25 && Files.exists(dir); i++) {
+        for (int i = 0; i < 75 && Files.exists(dir); i++) {
             TreeCopy.deleteRecursively(dir);
             if (!Files.exists(dir)) {
                 return;

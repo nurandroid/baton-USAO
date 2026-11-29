@@ -202,7 +202,10 @@ class AgentCliTest {
         List<Object> ra = Json.array(reviewer.get("args"));
         assertTrue(ra.containsAll(List.of("--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral")));
         assertEquals(proto.toRealPath().toString(), Path.of(Json.string(reviewer, "cwd")).toRealPath().toString());
-        assertEquals(proto.toString(), ra.get(ra.indexOf("-C") + 1), "путь с пробелами и кириллицей без искажений");
+        if (java.nio.charset.Charset.forName(System.getProperty("sun.jnu.encoding")).newEncoder().canEncode("п")) {
+            // подставной JVM принимает аргументы в ANSI-кодировке ОС; на раннере с кодовой страницей 1252 кириллица теряется
+            assertEquals(proto.toString(), ra.get(ra.indexOf("-C") + 1), "путь с пробелами и кириллицей без искажений");
+        }
         assertFalse(Files.exists(proto.resolve(".git")));
     }
 
@@ -367,7 +370,7 @@ class AgentCliTest {
         "0, noFile", "2, noFile",
         "1, claudeError", "1, claudeMaxTokens", "1, claudeNoStructured", "1, claudeBadTypes"})
     void technicalFailuresOfAnyRoleStopRunWithoutFixAndPass(int role, String failure) throws Exception {
-        timeout = Duration.ofSeconds(6);
+        timeout = failure.equals("hang") ? Duration.ofSeconds(6) : Duration.ofSeconds(90);
         Map<String, Object>[] good = goodCalls();
         for (int i = 0; i < 3; i++) {
             stub.call(i == role ? failure(role, failure) : good[i]);
