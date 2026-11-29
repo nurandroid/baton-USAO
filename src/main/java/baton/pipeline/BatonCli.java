@@ -22,6 +22,11 @@ public final class BatonCli {
     /** @return 0 — PASS, 1 — остановка, 2 — неверные аргументы. */
     public static int run(String[] args, InputStream in, PrintStream out, Integrations integrations,
                           Path lockFile) {
+        return run(args, in, out, integrations, lockFile, new baton.proc.CancelToken());
+    }
+
+    public static int run(String[] args, InputStream in, PrintStream out, Integrations integrations,
+                          Path lockFile, baton.proc.CancelToken cancel) {
         if (args.length != 2) {
             out.println("Использование: baton <файл-ТЗ> <новая-или-пустая-папка>");
             return 2;
@@ -35,6 +40,6 @@ public final class BatonCli {
             out.println("Недопустимый путь: " + e.getInput());
             return 2;
         }
-        return new Pipeline(integrations, in, out, lockFile).run(spec, dir).exitCode();
+        return new Pipeline(integrations, in, out, lockFile, cancel).run(spec, dir).exitCode();
     }
 }

@@ -253,4 +253,122 @@ class CommandChecksTest {
             RealPipelineTest.killJavaChildren();
         }
     }
+
+    // ---------- отмена между командами ----------
+
+    @Test
+    void cancelAfterFirstResultWasJournaledPreventsSecondCommand() throws Exception {
+        CancelToken token = new CancelToken();
+        Path ran = tmp.resolve("second-ran.txt");
+        CommandChecks c = new CommandChecks(new ProcessRunner(), tempBase, token, (d, cycle, r) -> {
+            journaled.add(cycle + ":" + r.name() + ":" + r.status());
+            token.cancel();
+        });
+        assertThrows(Integrations.Cancelled.class, () -> c.run(proto, List.of(cmd("first", "exit", "0"),
+                cmd("second", "touch", ran.toString()))));
+        assertEquals(List.of("1:first:PASSED"), journaled, "результат первой команды записан");
+        assertFalse(Files.exists(ran), "вторая команда не запускалась");
+        assertEquals(0, tempEntries(), "копия удалена");
+    }
+
+    // ---------- имя инструмента хоста не берётся из копии прототипа ----------
+
+    @Test
+    void bareHostToolNameIsNeverTakenFromPrototypeCopy() throws Exception {
+        assumeTrue(System.getProperty("os.name").toLowerCase().contains("win"));
+        Path marker = tmp.resolve("shadow-ran.txt");
+        Files.writeString(proto.resolve("shadowtool.cmd"), "@echo off\r\necho ran> \"" + marker + "\"\r\nexit /b 0\r\n");
+        List<CheckResult> r = checks.run(proto, List.of(new CheckCommand("t", "shadowtool.cmd", List.of(),
+                Duration.ofSeconds(30))));
+        assertEquals(Status.ERROR, byId(r, "t").status(), "одноимённый файл копии не запускается");
+        assertFalse(Files.exists(marker));
+    }
+
+    @Test
+    void explicitProjectFilesAreStillRunFromPrototypeCopy() throws Exception {
+        assumeTrue(System.getProperty("os.name").toLowerCase().contains("win"));
+        Path marker = tmp.resolve("mvnw-ran.txt");
+        Files.writeString(proto.resolve("mvnw.cmd"), "@echo off\r\necho ran> \"" + marker + "\"\r\nexit /b 0\r\n");
+        Files.createDirectories(proto.resolve("scripts"));
+        Path marker2 = tmp.resolve("script-ran.txt");
+        Files.writeString(proto.resolve("scripts").resolve("run.cmd"),
+                "@echo off\r\necho ran> \"" + marker2 + "\"\r\nexit /b 0\r\n");
+        List<CheckResult> r = checks.run(proto, List.of(
+                new CheckCommand("a", "mvnw.cmd", List.of("verify"), Duration.ofSeconds(30)),
+                new CheckCommand("b", "scripts\\run.cmd", List.of(), Duration.ofSeconds(30))));
+        assertEquals(Status.PASSED, byId(r, "a").status(), r.toString());
+        assertEquals(Status.PASSED, byId(r, "b").status(), r.toString());
+        assertTrue(Files.exists(marker) && Files.exists(marker2));
+    }
+
+    // ---------- обязательный файл проекта отсутствует в копии ----------
+
+    private ProcessRunner runnerWithShadowOnPath(Path shadowDir) {
+        String path = shadowDir + java.io.File.pathSeparator + System.getenv("PATH");
+        return new ProcessRunner(baton.proc.TreeKiller.platform(), Duration.ofSeconds(10), java.util.Map.of("PATH", path));
+    }
+
+    @Test
+    void missingProjectFileInCopyStopsWithItsNameAndNeverRunsSameNamedCommandFromPath() throws Exception {
+        assumeTrue(System.getProperty("os.name").toLowerCase().contains("win"));
+        Path shadowDir = Files.createDirectories(tmp.resolve("shadow-path"));
+        Path marker = tmp.resolve("path-mvnw-ran.txt");
+        Files.writeString(shadowDir.resolve("mvnw.cmd"), "@echo off\r\necho ran> \"" + marker + "\"\r\nexit /b 0\r\n");
+        CommandChecks c = new CommandChecks(runnerWithShadowOnPath(shadowDir), tempBase, new CancelToken(), journal);
+
+        List<CheckResult> r = c.run(proto, List.of(new CheckCommand("build", "mvnw.cmd", List.of("verify"),
+                Duration.ofSeconds(30)), cmd("next", "exit", "0")));
+
+        assertEquals(Status.ERROR, byId(r, "build").status());
+        assertTrue(byId(r, "build").details().contains("mvnw.cmd"), byId(r, "build").details());
+        assertTrue(byId(r, "build").details().contains("не найден"), byId(r, "build").details());
+        assertEquals(Status.SKIPPED, byId(r, "next").status());
+        assertFalse(Files.exists(marker), "одноимённая команда из PATH не запускалась");
+    }
+
+    @Test
+    void missingRelativeProjectPathInCopyIsAlsoStoppedByName() throws Exception {
+        List<CheckResult> r = checks.run(proto, List.of(new CheckCommand("script", "scripts\\run.cmd", List.of(),
+                Duration.ofSeconds(30))));
+        assertEquals(Status.ERROR, byId(r, "script").status());
+        assertTrue(byId(r, "script").details().contains("scripts\\run.cmd"), byId(r, "script").details());
+    }
+
+    @Test
+    void presentWrapperInCopyRunsEvenIfSameNamedCommandIsEarlierOnPath() throws Exception {
+        assumeTrue(System.getProperty("os.name").toLowerCase().contains("win"));
+        Path shadowDir = Files.createDirectories(tmp.resolve("shadow-path"));
+        Path pathMarker = tmp.resolve("path-mvnw-ran.txt");
+        Path copyMarker = tmp.resolve("copy-mvnw-ran.txt");
+        Files.writeString(shadowDir.resolve("mvnw.cmd"), "@echo off\r\necho ran> \"" + pathMarker + "\"\r\nexit /b 0\r\n");
+        Files.writeString(proto.resolve("mvnw.cmd"), "@echo off\r\necho ran> \"" + copyMarker + "\"\r\nexit /b 0\r\n");
+        CommandChecks c = new CommandChecks(runnerWithShadowOnPath(shadowDir), tempBase, new CancelToken(), journal);
+
+        List<CheckResult> r = c.run(proto, List.of(new CheckCommand("build", "mvnw.cmd", List.of("verify"),
+                Duration.ofSeconds(30))));
+
+        assertEquals(Status.PASSED, byId(r, "build").status(), r.toString());
+        assertTrue(Files.exists(copyMarker), "запущен wrapper из копии");
+        assertFalse(Files.exists(pathMarker), "команда из PATH не запускалась");
+    }
+
+    // ---------- Ctrl+C: код выхода процесса после отмены не считается дефектом ----------
+
+    @Test
+    void nonZeroExitCausedByCancellationIsCancelNotDefect() throws Exception {
+        CancelToken token = new CancelToken();
+        ProcessRunner interrupted = new ProcessRunner() {
+            @Override
+            public baton.proc.ProcessResult run(baton.proc.ProcessRequest req, CancelToken cancel) {
+                token.cancel(); // Ctrl+C дошёл и до самой команды: она завершилась с ненулевым кодом
+                return new baton.proc.ProcessResult(baton.proc.ProcessResult.Outcome.EXITED, -1073741510,
+                        "прервано", "", true, List.of(), "");
+            }
+        };
+        CommandChecks c = new CommandChecks(interrupted, tempBase, token, journal);
+        List<CheckResult> r = c.run(proto, List.of(cmd("build", "exit", "0"), cmd("next", "exit", "0")));
+        assertEquals(Status.ERROR, byId(r, "build").status(), "не дефект: исправление не запускается");
+        assertTrue(byId(r, "build").details().contains("отмена"), byId(r, "build").details());
+        assertEquals(Status.SKIPPED, byId(r, "next").status());
+    }
 }

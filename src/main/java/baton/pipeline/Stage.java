@@ -4,6 +4,7 @@ package baton.pipeline;
 public enum Stage {
     INTAKE("приём задания"),
     LOCK("замок единственного запуска"),
+    CLI("проверка CLI"),
     PLAN("план"),
     ENVIRONMENT("проверка окружения"),
     APPROVAL("утверждение плана"),

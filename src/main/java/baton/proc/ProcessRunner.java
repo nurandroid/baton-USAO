@@ -8,6 +8,7 @@ import java.io.OutputStream;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -19,7 +20,7 @@ import java.util.function.LongSupplier;
  * Общий запускатель внешних команд. Всегда подтверждает остановку всего дерева процессов:
  * быстрый выход родителя не считается подтверждением остановки потомков.
  */
-public final class ProcessRunner {
+public class ProcessRunner {
 
     private static final int MAX_CAPTURE = 256 * 1024;
     private static final long POLL_MS = 20;
@@ -27,6 +28,7 @@ public final class ProcessRunner {
     private final TreeKiller killer;
     private final Duration confirmTimeout;
     private final LongSupplier clock;
+    private final java.util.Map<String, String> environment;
 
     public ProcessRunner() {
         this(TreeKiller.platform(), Duration.ofSeconds(10));
@@ -38,9 +40,20 @@ public final class ProcessRunner {
 
     /** Часы подменяются только в испытаниях. */
     ProcessRunner(TreeKiller killer, Duration confirmTimeout, LongSupplier clock) {
+        this(killer, confirmTimeout, clock, java.util.Map.of());
+    }
+
+    /** Дополнительные переменные окружения дочерних процессов (например, PATH в испытаниях). */
+    public ProcessRunner(TreeKiller killer, Duration confirmTimeout, java.util.Map<String, String> environment) {
+        this(killer, confirmTimeout, System::nanoTime, environment);
+    }
+
+    private ProcessRunner(TreeKiller killer, Duration confirmTimeout, LongSupplier clock,
+                          java.util.Map<String, String> environment) {
         this.killer = killer;
         this.confirmTimeout = confirmTimeout;
         this.clock = clock;
+        this.environment = java.util.Map.copyOf(environment);
     }
 
     /** Выход после срока не считается успешным, даже если код 0. */
@@ -49,6 +62,9 @@ public final class ProcessRunner {
     }
 
     public ProcessResult run(ProcessRequest req, CancelToken cancel) {
+        if (cancel != null && cancel.isCancelled()) {
+            return new ProcessResult(Outcome.CANCELLED, -1, "", "", true, List.of(), "отмена до запуска процесса");
+        }
         long timeoutNanos;
         try {
             if (req.timeout() == null || req.timeout().isZero() || req.timeout().isNegative()) {
@@ -60,11 +76,14 @@ public final class ProcessRunner {
                     "некорректный таймаут: " + req.timeout() + "; процесс не запущен");
         }
         Process process;
+        Instant launchedAt = Instant.now().minusMillis(50);
         try {
             List<String> command = new ArrayList<>();
             command.add(req.executable());
             command.addAll(req.args());
-            process = new ProcessBuilder(command).directory(req.workDir().toFile()).start();
+            ProcessBuilder builder = new ProcessBuilder(command).directory(req.workDir().toFile());
+            builder.environment().putAll(environment);
+            process = builder.start();
         } catch (IOException | RuntimeException e) {
             return new ProcessResult(Outcome.START_FAILED, -1, "", "", true, List.of(),
                     "не удалось запустить: " + e.getMessage());
@@ -72,6 +91,7 @@ public final class ProcessRunner {
 
         Set<ProcessHandle> tracked = ConcurrentHashMap.newKeySet();
         tracked.add(process.toHandle());
+        Instant launched = launchedAt;
         Capture out = new Capture(process.getInputStream());
         Capture err = new Capture(process.getErrorStream());
         Thread outThread = null;
@@ -89,7 +109,7 @@ public final class ProcessRunner {
                     outcome = Outcome.EXITED;
                     break;
                 }
-                track(tracked, process);
+                track(tracked, process, launched, null);
                 if (cancel != null && cancel.isCancelled()) {
                     outcome = Outcome.CANCELLED;
                     break;
@@ -108,7 +128,7 @@ public final class ProcessRunner {
             failure = "сбой во время ожидания процесса: " + e;
         }
 
-        track(tracked, process);
+        track(tracked, process, launched, Instant.now());
         List<ProcessHandle> survivors = alive(tracked);
         if (!survivors.isEmpty()) {
             try {
@@ -140,12 +160,29 @@ public final class ProcessRunner {
         return new ProcessResult(outcome, code, out.text(), err.text(), confirmed, pids, detail);
     }
 
-    private static void track(Set<ProcessHandle> tracked, Process process) {
+    /**
+     * Потомки запущенного процесса. Если процесс уже завершился, его PID мог быть выдан постороннему процессу,
+     * поэтому берутся только процессы, начатые в окне между запуском и выходом родителя.
+     */
+    private static void track(Set<ProcessHandle> tracked, Process process, Instant launched, Instant exitedAt) {
         try {
-            process.toHandle().descendants().forEach(tracked::add);
+            ProcessHandle handle = process.toHandle();
+            if (handle.isAlive()) {
+                handle.descendants().forEach(tracked::add);
+            } else {
+                Instant until = exitedAt != null ? exitedAt : Instant.now();
+                handle.descendants()
+                        .filter(d -> startedWithinRun(d.info().startInstant().orElse(null), launched, until))
+                        .forEach(tracked::add);
+            }
         } catch (RuntimeException ignored) {
             // моментальный снимок может не получиться; повторим на следующем шаге
         }
+    }
+
+    /** Процесс начат в окне прогона: не раньше запуска и не позже выхода родителя. */
+    static boolean startedWithinRun(Instant start, Instant launched, Instant exited) {
+        return start != null && !start.isBefore(launched) && !start.isAfter(exited);
     }
 
     private static List<ProcessHandle> alive(Set<ProcessHandle> tracked) {

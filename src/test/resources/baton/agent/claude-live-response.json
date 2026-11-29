@@ -1,0 +1,1 @@
+{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","structured_output":{"status":"done","message":"Создан Hello.java; сборка javac и запуск java выполнены."}}

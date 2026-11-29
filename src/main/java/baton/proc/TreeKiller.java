@@ -14,6 +14,9 @@ public interface TreeKiller {
         boolean windows = System.getProperty("os.name", "").toLowerCase().contains("win");
         return handles -> {
             for (ProcessHandle h : handles) {
+                if (!h.isAlive()) {
+                    continue; // PID уже мог быть выдан постороннему процессу
+                }
                 if (windows) {
                     taskkill(h.pid());
                 } else {

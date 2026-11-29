@@ -49,6 +49,8 @@ final class Sim {
     final List<Integrations.StoppedEvidence> stoppedCalls = new ArrayList<>();
     final List<Evidence> savedEvidence = new ArrayList<>();
     Runnable duringImplement = () -> { };
+    Runnable duringSave = () -> { };
+    RuntimeException fixFailure;
 
     final ByteArrayOutputStream outBuffer = new ByteArrayOutputStream();
     final PrintStream out = new PrintStream(outBuffer, true, StandardCharsets.UTF_8);
@@ -101,6 +103,9 @@ final class Sim {
                     @Override
                     public AgentOutcome fix(Path dir, List<Defect> defects) {
                         log.add("fix");
+                        if (fixFailure != null) {
+                            throw fixFailure;
+                        }
                         fixCalls.add(defects);
                         return executorScript.isEmpty() ? AgentOutcome.done() : executorScript.poll();
                     }
@@ -122,6 +127,7 @@ final class Sim {
                     public Set<Artifact> save(Path dir, Evidence evidence) throws IOException {
                         log.add("save");
                         savedEvidence.add(evidence);
+                        duringSave.run();
                         if (storeThrows) {
                             throw new IOException("диск недоступен");
                         }
@@ -133,7 +139,8 @@ final class Sim {
                         log.add("saveStopped");
                         stoppedCalls.add(stopped);
                     }
-                });
+                },
+                () -> new Integrations.PreflightResult(List.of(), List.of()));
     }
 
     int count(String call) {

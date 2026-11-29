@@ -3,6 +3,7 @@ package baton.pipeline;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import baton.pipeline.Integrations.AgentOutcome;
 import baton.pipeline.Integrations.CheckCommand;
@@ -42,6 +43,10 @@ class RealPipelineTest {
     List<CheckCommand> commands;
     boolean writeReadme;
     boolean journalFailure;
+    baton.agent.HostEnvironment.Locator useHostEnvironment;
+    boolean executorWritesPythonExe;
+    final CancelToken cancelToken = new CancelToken();
+    java.util.function.Consumer<Integrations.CheckResult> journalAfter = r -> { };
     boolean uncheckedJournalError;
     java.util.function.Predicate<Integrations.CheckResult> journalFailsOn = r -> false;
     ProcessRunner runner = new ProcessRunner();
@@ -74,12 +79,16 @@ class RealPipelineTest {
         DiskEvidenceStore store = new DiskEvidenceStore(Clock.systemUTC());
         Integrations in = new Integrations(
                 s -> new Plan("План: сделать утилиту", false, commands),
-                p -> List.of(),
+                useHostEnvironment == null ? noEnvironment()
+                        : new baton.agent.HostEnvironment(runner, cancelToken, tempBase, useHostEnvironment),
                 new Integrations.Executor() {
                     @Override
                     public AgentOutcome implement(Path dir, String s, Plan p) throws IOException {
                         Files.createDirectories(dir.resolve("src"));
                         Files.writeString(dir.resolve("src/App.java"), "class App {}");
+                        if (executorWritesPythonExe) {
+                            Files.copy(Path.of(ChildCommand.java()), dir.resolve("python.exe"));
+                        }
                         if (writeReadme) {
                             Files.writeString(dir.resolve("README.md"), readmeText);
                         }
@@ -93,7 +102,7 @@ class RealPipelineTest {
                         return AgentOutcome.done();
                     }
                 },
-                new CommandChecks(runner, tempBase, new CancelToken(), (d, c, r) -> {
+                new CommandChecks(runner, tempBase, cancelToken, (d, c, r) -> {
                     if (journalFailure || journalFailsOn.test(r)) {
                         if (uncheckedJournalError) {
                             throw new java.io.UncheckedIOException(new IOException("журнал недоступен"));
@@ -101,6 +110,7 @@ class RealPipelineTest {
                         throw new IOException("журнал недоступен");
                     }
                     store.append(d, c, r);
+                    journalAfter.accept(r);
                 }),
                 dir -> {
                     duringReview.run();
@@ -109,7 +119,7 @@ class RealPipelineTest {
                 new TreeFingerprint(),
                 store);
         return BatonCli.run(new String[] {spec.toString(), proto.toString()},
-                Sim.answer("да\n"), out, in, lock);
+                Sim.answer("да\n"), out, in, lock, cancelToken);
     }
 
     @Test
@@ -328,11 +338,76 @@ class RealPipelineTest {
         String checks = Files.readString(onlyRunFolder(tmp.resolve("proto.baton")).resolve("checks.txt"));
         assertTrue(checks.contains("== компиляция — PASSED") && checks.contains("выход"), checks);
     }
+    private static Integrations.Environment noEnvironment() {
+        return p -> List.of();
+    }
+
     private static Path onlyRunFolder(Path base) throws IOException {
         try (Stream<Path> s = Files.list(base)) {
             List<Path> all = s.toList();
             assertEquals(1, all.size());
             return all.get(0);
         }
+    }
+
+    // ---------- отмена после записи результата первой команды ----------
+
+    @Test
+    void cancelAfterFirstCommandResultStopsRunWithoutSecondCommandOrPass() throws Exception {
+        commands = List.of(command("first", "exit", "0"), command("second", "touch", "second-ran.txt"));
+        journalAfter = r -> cancelToken.cancel();
+        Path proto = tmp.resolve("proto");
+        assertEquals(1, run(proto), out());
+        assertTrue(out().contains("отмена"), out());
+        assertFalse(out().contains("PASS\n"));
+        String checks = Files.readString(onlyRunFolder(tmp.resolve("proto.baton")).resolve("checks.txt"));
+        assertTrue(checks.contains("== first — PASSED") && !checks.contains("== second"), checks);
+        assertFalse(Files.exists(lock), "остановка подтверждена — замок снят");
+    }
+
+    // ---------- подмена проверенного Python файлом из прототипа ----------
+
+    @Test
+    void prototypeCannotReplaceVerifiedHostPythonWithItsOwnPythonExe() throws Exception {
+        assumeTrue(System.getProperty("os.name").toLowerCase().contains("win"));
+        Path hostDir = Files.createDirectories(tmp.resolve("host-python"));
+        Path hostMarker = tmp.resolve("host-python-ran.txt");
+        Path host = hostDir.resolve("python.cmd");
+        Files.writeString(host, "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo Python 3.12.1\r\n  exit /b 0\r\n)\r\n"
+                + "echo ran> \"" + hostMarker + "\"\r\nexit /b 0\r\n");
+        useHostEnvironment = exe -> List.of(host);
+        executorWritesPythonExe = true;
+        commands = List.of(new CheckCommand("tests", "python.exe", List.of("-m", "pytest"),
+                java.time.Duration.ofSeconds(30)));
+        Path proto = tmp.resolve("proto");
+
+        assertEquals(0, run(proto), out());
+
+        assertTrue(Files.exists(proto.resolve("python.exe")), "исполнитель создал свой python.exe");
+        assertTrue(Files.exists(hostMarker), "выполнен подтверждённый Python хоста");
+        assertTrue(out().contains(host.toAbsolutePath().toString()), "путь показан в плане: " + out());
+        String checks = Files.readString(onlyRunFolder(tmp.resolve("proto.baton")).resolve("checks.txt"));
+        assertTrue(checks.contains("команда: " + host.toAbsolutePath()), "в журнале фактически выполненная команда");
+        assertFalse(checks.contains("команда: python.exe"), checks);
+    }
+
+    // ---------- отсутствующий mvnw.cmd и одноимённая команда в PATH ----------
+
+    @Test
+    void missingWrapperStopsAtChecksByNameAndPathCommandIsNotRun() throws Exception {
+        assumeTrue(System.getProperty("os.name").toLowerCase().contains("win"));
+        Path shadowDir = Files.createDirectories(tmp.resolve("shadow-path"));
+        Path marker = tmp.resolve("path-mvnw-ran.txt");
+        Files.writeString(shadowDir.resolve("mvnw.cmd"), "@echo off\r\necho ran> \"" + marker + "\"\r\nexit /b 0\r\n");
+        runner = new ProcessRunner(baton.proc.TreeKiller.platform(), java.time.Duration.ofSeconds(10),
+                java.util.Map.of("PATH", shadowDir + java.io.File.pathSeparator + System.getenv("PATH")));
+        commands = List.of(new CheckCommand("build", "mvnw.cmd", List.of("verify"), java.time.Duration.ofSeconds(30)));
+
+        assertEquals(1, run(tmp.resolve("proto")), out());
+
+        assertTrue(out().contains("ОСТАНОВКА на этапе CHECKS"), out());
+        assertTrue(out().contains("mvnw.cmd") && out().contains("не найден"), out());
+        assertFalse(Files.exists(marker), "команда из PATH не запускалась");
+        assertEquals(0, fixes.size(), "техническая остановка без исправления");
     }
 }

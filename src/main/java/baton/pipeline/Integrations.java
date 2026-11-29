@@ -13,7 +13,46 @@ public record Integrations(
         Checks checks,
         Reviewer reviewer,
         Fingerprints fingerprints,
-        EvidenceStore evidence) {
+        EvidenceStore evidence,
+        Preflight preflight) {
+
+    /** Совместимый конструктор: без проверки CLI. */
+    public Integrations(Architect architect, Environment environment, Executor executor, Checks checks,
+                        Reviewer reviewer, Fingerprints fingerprints, EvidenceStore evidence) {
+        this(architect, environment, executor, checks, reviewer, fingerprints, evidence,
+                () -> new PreflightResult(List.of(), List.of()));
+    }
+
+    /** Проверка CLI под замком до вызова архитектора: версии, вход через подписку, отсутствие API-ключей. */
+    public interface Preflight {
+        /** Сведения для показа владельцу при старте, до любых внешних вызовов (процессы не запускаются). */
+        default List<String> startupFacts() {
+            return List.of();
+        }
+
+        PreflightResult check() throws Exception;
+    }
+
+    public record PreflightResult(List<String> problems, List<String> facts) {
+    }
+
+    /** Контекст ревью: ТЗ, утверждённый план и результаты проверок текущей версии. */
+    public record ReviewContext(String spec, Plan plan, List<CheckResult> checks) {
+    }
+
+    /** Остановка дерева процессов внешнего вызова не подтверждена. */
+    public static final class UnconfirmedTermination extends Exception {
+        public UnconfirmedTermination(String message) {
+            super(message);
+        }
+    }
+
+    /** Внешний вызов прерван отменой владельца. */
+    public static final class Cancelled extends Exception {
+        public Cancelled() {
+            super("отмена владельцем");
+        }
+    }
 
     public interface Architect {
         Plan plan(String spec) throws Exception;
@@ -22,6 +61,14 @@ public record Integrations(
     public interface Environment {
         /** Пустой список — окружение готово; иначе перечень причин недоступности. */
         List<String> problems(Plan plan) throws Exception;
+
+        /**
+         * Фиксирует инструменты хоста по абсолютным путям проверенных файлов; показывается владельцу в плане и
+         * используется во всех циклах. По умолчанию план не меняется.
+         */
+        default Plan pin(Plan plan) throws Exception {
+            return plan;
+        }
     }
 
     public interface Executor {
@@ -41,6 +88,11 @@ public record Integrations(
 
     public interface Reviewer {
         Review review(Path dir) throws Exception;
+
+        /** Ревью с контекстом; по умолчанию контекст не нужен. */
+        default Review review(Path dir, ReviewContext context) throws Exception {
+            return review(dir);
+        }
     }
 
     public interface Fingerprints {

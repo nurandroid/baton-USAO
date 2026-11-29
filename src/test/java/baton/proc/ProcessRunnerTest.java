@@ -22,6 +22,26 @@ class ProcessRunnerTest {
         return new ProcessRequest(ChildCommand.java(), ChildCommand.args(mode), tmp, stdin, timeout);
     }
 
+    /** Процессы-«выжившие» запускаются вне TempDir: Windows не даёт удалить папку, пока процесс не освободил её. */
+    java.nio.file.Path survivorDir;
+
+    ProcessRequest survivorReq() {
+        try {
+            survivorDir = java.nio.file.Files.createTempDirectory("baton-survivor-");
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException(e);
+        }
+        return new ProcessRequest(ChildCommand.java(), ChildCommand.args("sleep", "60000"), survivorDir, null,
+                Duration.ofSeconds(1));
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void deleteSurvivorDir() {
+        if (survivorDir != null) {
+            TestFiles.deleteWithRetry(survivorDir);
+        }
+    }
+
     static long grandchildPid(ProcessResult r) {
         return r.stdout().lines().filter(l -> l.startsWith("grandchild="))
                 .map(l -> Long.parseLong(l.substring("grandchild=".length()).trim()))
@@ -97,7 +117,7 @@ class ProcessRunnerTest {
     @Test
     void unconfirmedTerminationIsReportedWithSurvivors() {
         ProcessRunner lazy = new ProcessRunner(handles -> { }, Duration.ofMillis(600));
-        ProcessResult r = lazy.run(req(Duration.ofSeconds(1), null, "sleep", "60000"), null);
+        ProcessResult r = lazy.run(survivorReq(), null);
         try {
             assertEquals(Outcome.TIMED_OUT, r.outcome());
             assertFalse(r.terminationConfirmed());
@@ -179,7 +199,7 @@ class ProcessRunnerTest {
         ProcessRunner broken = new ProcessRunner(handles -> {
             throw new IllegalStateException("taskkill недоступен");
         }, Duration.ofMillis(500));
-        ProcessResult r = broken.run(req(Duration.ofSeconds(1), null, "sleep", "60000"), null);
+        ProcessResult r = broken.run(survivorReq(), null);
         try {
             assertEquals(Outcome.TIMED_OUT, r.outcome());
             assertFalse(r.terminationConfirmed());
@@ -215,5 +235,59 @@ class ProcessRunnerTest {
                 }
             });
         }
+    }
+
+    @Test
+    void alreadyCancelledTokenPreventsLaunch() {
+        Path marker = tmp.resolve("started.txt");
+        CancelToken cancelled = new CancelToken();
+        cancelled.cancel();
+        ProcessResult r = runner.run(new ProcessRequest(ChildCommand.java(),
+                ChildCommand.args("touch", marker.toString()), tmp, null, Duration.ofSeconds(30)), cancelled);
+        assertEquals(Outcome.CANCELLED, r.outcome());
+        assertTrue(r.terminationConfirmed());
+        assertFalse(java.nio.file.Files.exists(marker), "процесс не должен запускаться после отмены");
+    }
+
+    // ---------- очистка затрагивает только процессы текущего прогона ----------
+
+    @Test
+    void foreignProcessStaysAliveAfterTimeoutCancelAndQuickExitCleanups() throws Exception {
+        Process foreign = new ProcessBuilder(ChildCommand.java(), "-cp",
+                ChildCommand.args("sleep", "60000").get(1), "baton.proc.TestChild", "sleep", "60000")
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        try {
+            Thread.sleep(500);
+            runner.run(req(Duration.ofSeconds(3), null, "spawn", "sleep"), null);
+            runner.run(req(Duration.ofSeconds(30), null, "spawn", "exit"), null);
+            runner.run(req(Duration.ofSeconds(30), null, "chain", "wait"), null);
+            CancelToken cancel = new CancelToken();
+            Thread.ofVirtual().start(() -> {
+                try {
+                    Thread.sleep(1500);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                cancel.cancel();
+            });
+            runner.run(req(Duration.ofSeconds(60), null, "spawn", "sleep"), cancel);
+            assertTrue(foreign.isAlive(), "посторонний процесс не должен быть затронут очисткой");
+        } finally {
+            foreign.destroyForcibly();
+            foreign.waitFor(10, java.util.concurrent.TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void onlyProcessesStartedDuringTheRunCanBeDescendantsOfAnExitedParent() {
+        java.time.Instant launched = java.time.Instant.parse("2026-11-29T10:00:00Z");
+        java.time.Instant exited = launched.plusSeconds(5);
+        assertTrue(ProcessRunner.startedWithinRun(launched.plusSeconds(1), launched, exited));
+        assertTrue(ProcessRunner.startedWithinRun(launched, launched, exited));
+        assertFalse(ProcessRunner.startedWithinRun(launched.minusSeconds(1), launched, exited),
+                "процесс, существовавший до запуска, — посторонний");
+        assertFalse(ProcessRunner.startedWithinRun(exited.plusSeconds(1), launched, exited),
+                "процесс, начатый после выхода родителя (повторное использование PID), — посторонний");
+        assertFalse(ProcessRunner.startedWithinRun(null, launched, exited), "неизвестное время старта — не трогаем");
     }
 }

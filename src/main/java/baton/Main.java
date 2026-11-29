@@ -1,5 +1,10 @@
 package baton;
 
+import baton.agent.ClaudeExecutor;
+import baton.agent.CliConfig;
+import baton.agent.CliPreflight;
+import baton.agent.CodexRoles;
+import baton.agent.HostEnvironment;
 import baton.pipeline.BatonCli;
 import baton.pipeline.CommandChecks;
 import baton.pipeline.DiskEvidenceStore;
@@ -10,40 +15,80 @@ import baton.proc.ProcessRunner;
 import java.io.PrintStream;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.Map;
 
 public final class Main {
+
+    /** Сколько ждать штатной остановки текущего вызова после Ctrl+C. */
+    private static final long CANCEL_WAIT_MS = 120_000;
 
     private Main() {
     }
 
+    /** Ctrl+C перехвачен: JVM уже завершается, хук ждёт этот поток. */
+    private static final java.util.concurrent.atomic.AtomicBoolean SHUTTING_DOWN =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
     public static void main(String[] args) {
         int code = run(args, System.out);
-        if (code != 0) {
+        if (shouldExit(code, SHUTTING_DOWN.get())) {
             System.exit(code);
         }
     }
 
-    static int run(String[] args, PrintStream out) {
-        return run(args, out, BatonCli.defaultLockFile());
+    /**
+     * После Ctrl+C JVM уже в завершении: вызов {@code System.exit} из основного потока заблокировался бы навсегда,
+     * а хук отмены ждал бы его до таймаута. Поэтому поток просто возвращается из main.
+     */
+    static boolean shouldExit(int code, boolean jvmShuttingDown) {
+        return code != 0 && !jvmShuttingDown;
     }
 
-    static int run(String[] args, PrintStream out, Path lockFile) {
+    static int run(String[] args, PrintStream out) {
+        return run(args, out, BatonCli.defaultLockFile(), System.getenv());
+    }
+
+    static int run(String[] args, PrintStream out, Path lockFile, Map<String, String> env) {
         if (args.length == 0) {
             out.println("БАТОН");
             return 0;
         }
-        // Агентские интеграции (архитектор, окружение, исполнитель, ревьюер) подключаются в задаче 2б.
-        Integrations base = Integrations.unavailable();
+        CancelToken cancel = new CancelToken();
+        CliConfig config = CliConfig.fromEnvironment(env);
+        ProcessRunner runner = new ProcessRunner();
+        Path tempBase = Path.of(System.getProperty("java.io.tmpdir"));
         DiskEvidenceStore evidence = new DiskEvidenceStore(Clock.systemUTC());
+        CodexRoles codex = new CodexRoles(config, runner, cancel);
         Integrations wired = new Integrations(
-                base.architect(),
-                base.environment(),
-                base.executor(),
-                new CommandChecks(new ProcessRunner(), Path.of(System.getProperty("java.io.tmpdir")),
-                        new CancelToken(), evidence),
-                base.reviewer(),
+                codex.architect(),
+                new HostEnvironment(runner, cancel, tempBase),
+                new ClaudeExecutor(config, runner, cancel),
+                new CommandChecks(runner, tempBase, cancel, evidence),
+                codex.reviewer(),
                 new TreeFingerprint(),
-                evidence);
-        return BatonCli.run(args, System.in, out, wired, lockFile);
+                evidence,
+                new CliPreflight(config, runner, cancel, env));
+
+        // Ctrl+C: прекратить переходы и дождаться подтверждённой остановки дерева текущего вызова.
+        Thread worker = Thread.currentThread();
+        Thread hook = new Thread(() -> {
+            SHUTTING_DOWN.set(true);
+            cancel.cancel();
+            try {
+                worker.join(CANCEL_WAIT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "baton-cancel");
+        Runtime.getRuntime().addShutdownHook(hook);
+        try {
+            return BatonCli.run(args, System.in, out, wired, lockFile, cancel);
+        } finally {
+            try {
+                Runtime.getRuntime().removeShutdownHook(hook);
+            } catch (IllegalStateException ignored) {
+                // JVM уже завершается по Ctrl+C: хук дожидается этого потока
+            }
+        }
     }
 }

@@ -1,5 +1,6 @@
 package baton.pipeline;
 
+import baton.pipeline.Integrations.Cancelled;
 import baton.pipeline.Integrations.CheckCommand;
 import baton.pipeline.Integrations.CheckResult;
 import baton.pipeline.Integrations.Status;
@@ -39,7 +40,8 @@ public final class CommandChecks implements Integrations.Checks {
     }
 
     @Override
-    public List<CheckResult> run(Path dir, List<CheckCommand> commands) throws IOException, TreeException {
+    public List<CheckResult> run(Path dir, List<CheckCommand> commands)
+            throws IOException, TreeException, Cancelled {
         int cycleNumber = ++cycle;
         TreeSnapshot original = TreeSnapshot.of(dir);
         Path copy = Files.createTempDirectory(tempBase, "baton-copy-");
@@ -66,6 +68,9 @@ public final class CommandChecks implements Integrations.Checks {
                         // неподтверждённая остановка важнее сбоя записи: замок должен остаться
                     }
                     continue;
+                }
+                if (cancel.isCancelled()) {
+                    throw new Cancelled(); // после запроса отмены новые команды не запускаются
                 }
                 CheckResult result = execute(command, copy, original);
                 if (result.status() == Status.UNCONFIRMED) {
@@ -96,9 +101,19 @@ public final class CommandChecks implements Integrations.Checks {
     }
 
     private CheckResult execute(CheckCommand command, Path copy, TreeSnapshot original) {
-        ProcessResult r = runner.run(new ProcessRequest(resolve(command.executable(), copy), command.args(),
-                copy, null, command.timeout()), cancel);
         String line = command.commandLine();
+        String executable = command.executable();
+        if (isProjectFile(executable)) {
+            Path target = projectFile(executable, copy);
+            if (target == null) {
+                return new CheckResult(command.id(), Status.ERROR,
+                        "файл проекта не найден в копии прототипа: " + executable
+                                + "; одноимённая команда из PATH не запускается", line, null, "", "");
+            }
+            executable = target.toString();
+        }
+        ProcessResult r = runner.run(new ProcessRequest(executable, command.args(), copy, null, command.timeout()),
+                cancel);
         if (!r.terminationConfirmed()) {
             return result(command, Status.UNCONFIRMED, r.detail(), line, null, r);
         }
@@ -113,6 +128,11 @@ public final class CommandChecks implements Integrations.Checks {
                 return result(command, Status.ERROR, r.detail(), line, null, r);
             default:
                 break;
+        }
+        if (cancel.isCancelled() && r.exitCode() != 0) {
+            // Ctrl+C дошёл и до самой команды: ненулевой код — следствие отмены, а не дефект проверки
+            return result(command, Status.ERROR, "отмена владельцем (Ctrl+C): команда прервана, код "
+                    + r.exitCode(), line, r.exitCode(), r);
         }
         Optional<String> violation = original.firstViolationIn(copy);
         if (violation.isPresent()) {
@@ -136,15 +156,24 @@ public final class CommandChecks implements Integrations.Checks {
     }
 
     /** Относительный путь с разделителем или файл в корне копии разрешается относительно копии. */
-    private static String resolve(String executable, Path copy) {
-        Path candidate = copy.resolve(executable);
+    /**
+     * Файл проекта, который создаёт исполнитель и который запускается из копии прототипа: имена {@code mvnw*},
+     * {@code gradlew*} и любые пути с разделителем. Прочие имена — инструменты хоста.
+     */
+    public static boolean isProjectFile(String executable) {
+        String name = executable.toLowerCase(java.util.Locale.ROOT);
+        return executable.contains("/") || executable.contains("\\")
+                || name.startsWith("mvnw") || name.startsWith("gradlew");
+    }
+
+    /** Файл проекта в копии прототипа (или абсолютный путь); {@code null}, если файла нет. */
+    private static Path projectFile(String executable, Path copy) {
         try {
-            if (!Path.of(executable).isAbsolute() && Files.isRegularFile(candidate)) {
-                return candidate.toString();
-            }
-        } catch (RuntimeException ignored) {
-            // некорректное имя файла: оставим как есть, запуск сообщит о сбое
+            Path p = Path.of(executable);
+            Path target = p.isAbsolute() ? p : copy.resolve(executable);
+            return Files.isRegularFile(target) ? target : null;
+        } catch (RuntimeException e) {
+            return null;
         }
-        return executable;
     }
 }

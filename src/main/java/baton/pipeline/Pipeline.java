@@ -2,6 +2,10 @@ package baton.pipeline;
 
 import baton.pipeline.Integrations.AgentOutcome;
 import baton.pipeline.Integrations.Artifact;
+import baton.pipeline.Integrations.Cancelled;
+import baton.pipeline.Integrations.PreflightResult;
+import baton.pipeline.Integrations.ReviewContext;
+import baton.pipeline.Integrations.UnconfirmedTermination;
 import baton.pipeline.Integrations.CheckCommand;
 import baton.pipeline.Integrations.CheckResult;
 import baton.pipeline.Integrations.Cycle;
@@ -15,6 +19,7 @@ import baton.pipeline.Integrations.StoppedEvidence;
 import baton.pipeline.Integrations.Status;
 import baton.pipeline.Integrations.Unavailable;
 import baton.pipeline.Integrations.Verdict;
+import baton.proc.CancelToken;
 import baton.proc.RunLock;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -31,6 +36,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Stream;
 
 /** Последовательный конвейер одной задачи. */
@@ -50,6 +59,7 @@ public final class Pipeline {
     private boolean dirCreated;
     private List<CheckCommand> commandsAtStart;
     private final Path lockFile;
+    private final CancelToken cancel;
     private RunLock lock;
     private Plan approvedPlan;
     private final List<Cycle> cycles = new ArrayList<>();
@@ -59,6 +69,12 @@ public final class Pipeline {
     private final List<Finding> nonBlocking = new ArrayList<>();
 
     public Pipeline(Integrations integrations, InputStream input, PrintStream out, Path lockFile) {
+        this(integrations, input, out, lockFile, new CancelToken());
+    }
+
+    public Pipeline(Integrations integrations, InputStream input, PrintStream out, Path lockFile,
+                    CancelToken cancel) {
+        this.cancel = cancel;
         this.lockFile = lockFile;
         this.in = integrations;
         this.input = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
@@ -75,6 +91,7 @@ public final class Pipeline {
         } catch (Stop stop) {
             out.println("ОСТАНОВКА на этапе " + stop.stage + " (" + stop.stage.title() + "): " + stop.getMessage());
             out.println("Выполнено: " + (work.isEmpty() ? "ничего" : String.join("; ", work)));
+            out.println("Итог раундов: использовано исправлений: " + fixRounds + " из " + MAX_FIX_ROUNDS);
             if (dirCreated) {
                 out.println("Файлы частичного результата сохранены в папке запуска.");
                 saveStopped(dir, stop);
@@ -128,6 +145,22 @@ public final class Pipeline {
         stage(Stage.LOCK);
         acquireLock(dir);
 
+        stage(Stage.CLI);
+        for (String fact : in.preflight().startupFacts()) {
+            out.println("  " + fact);
+        }
+        PreflightResult preflight = call(Stage.CLI, "проверка CLI", () -> in.preflight().check());
+        if (preflight == null || preflight.problems() == null) {
+            throw new Stop(Stage.CLI, "проверка CLI не вернула результат");
+        }
+        for (String fact : preflight.facts() == null ? List.<String>of() : preflight.facts()) {
+            out.println("  " + fact);
+        }
+        if (!preflight.problems().isEmpty()) {
+            throw new Stop(Stage.CLI, "CLI недоступны: " + String.join("; ", preflight.problems()));
+        }
+        work.add("CLI проверены");
+
         stage(Stage.PLAN);
         Plan plan = call(Stage.PLAN, "архитектор", () -> in.architect().plan(spec));
         if (plan == null || plan.text() == null || plan.text().isBlank()) {
@@ -146,16 +179,23 @@ public final class Pipeline {
         if (!problems.isEmpty()) {
             throw new Stop(Stage.ENVIRONMENT, "окружение недоступно: " + String.join(", ", problems));
         }
+        Plan pinned = call(Stage.ENVIRONMENT, "фиксация инструментов хоста", () -> in.environment().pin(plan));
+        if (pinned == null) {
+            throw new Stop(Stage.ENVIRONMENT, "фиксация инструментов хоста не вернула план");
+        }
+        validateCommands(pinned);
+        commandsAtStart = List.copyOf(pinned.checks());
+        approvedPlan = pinned;
         work.add("окружение проверено");
 
         stage(Stage.APPROVAL);
         out.println("План:");
-        out.println(plan.text());
+        out.println(approvedPlan.text());
         out.println("Обязательные проверки (команды):");
         for (CheckCommand c : commandsAtStart) {
             out.println("  " + c.id() + ": " + c.commandLine() + " [таймаут " + c.timeout().toSeconds() + " с]");
         }
-        if (plan.externalReviewRecommended()) {
+        if (approvedPlan.externalReviewRecommended()) {
             out.println("Отметка архитектора: требуется внешнее ревью плана до утверждения.");
         }
         awaitApproval();
@@ -170,7 +210,7 @@ public final class Pipeline {
         }
 
         stage(Stage.EXECUTE);
-        requireDone(Stage.EXECUTE, call(Stage.EXECUTE, "исполнитель", () -> in.executor().implement(dir, spec, plan)));
+        requireDone(Stage.EXECUTE, call(Stage.EXECUTE, "исполнитель", () -> in.executor().implement(dir, spec, approvedPlan)));
         work.add("реализация выполнена");
 
         List<CheckResult> checks;
@@ -202,7 +242,9 @@ public final class Pipeline {
             reviewedFingerprint = beforeReview;
             lastFingerprint = beforeReview;
             stage(Stage.REVIEW);
-            review = call(Stage.REVIEW, "ревьюер", () -> in.reviewer().review(dir));
+            List<CheckResult> reviewChecks = checks;
+            review = call(Stage.REVIEW, "ревьюер",
+                    () -> in.reviewer().review(dir, new ReviewContext(spec, approvedPlan, reviewChecks)));
             if (!beforeReview.equals(fingerprint(Stage.REVIEW, dir))) {
                 throw new Stop(Stage.REVIEW, "отпечаток исходного дерева изменился во время ревью");
             }
@@ -234,6 +276,9 @@ public final class Pipeline {
         if (!reviewedFingerprint.equals(fingerprint(Stage.SAVE, dir))) {
             throw new Stop(Stage.SAVE, "отпечаток исходного дерева изменился при сохранении результатов");
         }
+        if (cancel.isCancelled()) {
+            throw new Stop(Stage.SAVE, "отмена владельцем (Ctrl+C) до выдачи PASS");
+        }
         work.add("результаты сохранены");
         stage(Stage.DONE);
 
@@ -256,6 +301,9 @@ public final class Pipeline {
     }
 
     private void stage(Stage stage) {
+        if (stage != Stage.DONE && cancel.isCancelled()) {
+            throw new Stop(stage, "отмена владельцем (Ctrl+C)");
+        }
         out.println("[" + stage + "] " + stage.title());
     }
 
@@ -319,12 +367,30 @@ public final class Pipeline {
     }
 
     private void awaitApproval() {
+        out.println("Утвердить план? (да/нет)");
+        CompletableFuture<String> answerFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                return input.readLine();
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        }, task -> Thread.ofVirtual().start(task));
         String answer;
-        try {
-            out.println("Утвердить план? (да/нет)");
-            answer = input.readLine();
-        } catch (IOException e) {
-            throw new Stop(Stage.APPROVAL, "утверждение не получено: " + e.getMessage());
+        while (true) {
+            if (cancel.isCancelled()) {
+                throw new Stop(Stage.APPROVAL, "отмена владельцем (Ctrl+C)");
+            }
+            try {
+                answer = answerFuture.get(100, TimeUnit.MILLISECONDS);
+                break;
+            } catch (TimeoutException e) {
+                continue;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new Stop(Stage.APPROVAL, "ожидание утверждения прервано");
+            } catch (ExecutionException e) {
+                throw new Stop(Stage.APPROVAL, "утверждение не получено: " + e.getCause().getMessage());
+            }
         }
         if (answer == null) {
             throw new Stop(Stage.APPROVAL, "утверждение не получено");
@@ -402,11 +468,11 @@ public final class Pipeline {
             throw new Stop(Stage.FIX, "исчерпан лимит исправлений (" + MAX_FIX_ROUNDS + "), остались дефекты: "
                     + defects.stream().map(Defect::description).toList());
         }
-        fixRounds++;
-        out.println("[" + Stage.FIX + "] раунд " + fixRounds + " из " + MAX_FIX_ROUNDS
+        out.println("[" + Stage.FIX + "] раунд " + (fixRounds + 1) + " из " + MAX_FIX_ROUNDS
                 + ", дефектов: " + defects.size());
         List<Defect> all = List.copyOf(defects);
         requireDone(Stage.FIX, call(Stage.FIX, "исполнитель", () -> in.executor().fix(dir, all)));
+        fixRounds++; // раунд расходуется только после подтверждённого DONE
         work.add("исправление № " + fixRounds + " выполнено");
     }
 
@@ -441,10 +507,18 @@ public final class Pipeline {
     }
 
     private <T> T call(Stage stage, String what, Call<T> call) {
+        if (cancel.isCancelled()) {
+            throw new Stop(stage, what + ": отмена владельцем (Ctrl+C), вызов не запущен");
+        }
         try {
             return call.get();
         } catch (Unavailable e) {
             throw new Stop(stage, e.getMessage());
+        } catch (UnconfirmedTermination e) {
+            lock.markUnconfirmed();
+            throw new Stop(stage, what + ": остановка процессов не подтверждена — " + e.getMessage());
+        } catch (Cancelled e) {
+            throw new Stop(stage, what + ": отмена владельцем (Ctrl+C)");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new Stop(stage, what + ": вызов прерван");

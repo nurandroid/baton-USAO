@@ -1,0 +1,5 @@
+{
+  "architect": {"model": "gpt-6.2-sol", "reasoning": "high"},
+  "executor":  {"model": "sonnet",      "reasoning": "high"},
+  "reviewer":  {"model": "gpt-6.2-sol", "reasoning": "high"}
+}
