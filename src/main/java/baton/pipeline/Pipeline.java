@@ -57,12 +57,14 @@ public final class Pipeline {
     private final List<String> work = new ArrayList<>();
     private int fixRounds;
     private boolean dirCreated;
+    private Path currentDir;
     private List<CheckCommand> commandsAtStart;
     private final Path lockFile;
     private final CancelToken cancel;
     private RunLock lock;
     private Plan approvedPlan;
     private final List<Cycle> cycles = new ArrayList<>();
+    private final List<Integer> reviewCycles = new ArrayList<>();
     private Review lastReview;
     private String lastFingerprint;
     private String reviewedFingerprint;
@@ -83,9 +85,11 @@ public final class Pipeline {
 
     public RunResult run(Path specFile, Path dir) {
         boolean clean = false;
+        currentDir = dir;
         try {
             RunResult result = execute(specFile, dir);
             printReport(result);
+            flushCliOutput(dir);
             clean = true;
             return result;
         } catch (Stop stop) {
@@ -96,10 +100,35 @@ public final class Pipeline {
                 out.println("Файлы частичного результата сохранены в папке запуска.");
                 saveStopped(dir, stop);
             }
+            flushCliOutput(dir);
             clean = true;
             return new RunResult(false, stop.stage, stop.getMessage(), List.copyOf(work));
         } finally {
             finishLock(clean);
+        }
+    }
+
+    /** Запись ревью — доказательство прогона: при сбое записи прогон останавливается до исправления и PASS. */
+    private void saveReviewRecord(Path specFile, String spec, Review review) {
+        int cycle = cycles.size();
+        reviewCycles.add(cycle);
+        try {
+            String sha = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(spec.getBytes(StandardCharsets.UTF_8)));
+            in.evidence().saveReview(currentDir, new Integrations.ReviewRecord(cycle,
+                    specFile.toString(), sha, reviewedFingerprint, review));
+        } catch (Exception e) {
+            throw new Stop(Stage.REVIEW, "не удалось сохранить запись ревью, цикл " + cycle + ": " + e.getMessage());
+        }
+    }
+
+    private void flushCliOutput(Path dir) {
+        try {
+            for (String line : in.evidence().saveCliOutput(dir)) {
+                out.println(line);
+            }
+        } catch (Exception e) {
+            out.println("Не удалось сохранить полный вывод CLI: " + e.getMessage());
         }
     }
 
@@ -249,6 +278,7 @@ public final class Pipeline {
                 throw new Stop(Stage.REVIEW, "отпечаток исходного дерева изменился во время ревью");
             }
             lastReview = review;
+            saveReviewRecord(specFile, spec, review);
             validate(review);
             review.findings().stream().filter(f -> !f.blocking()).forEach(nonBlocking::add);
             if (review.verdict() == Verdict.APPROVED) {
@@ -263,6 +293,15 @@ public final class Pipeline {
         }
 
         stage(Stage.SAVE);
+        List<Integer> lostRecords;
+        try {
+            lostRecords = in.evidence().missingReviewRecords(dir, List.copyOf(reviewCycles));
+        } catch (Exception e) {
+            throw new Stop(Stage.SAVE, "не удалось проверить записи ревью: " + e.getMessage());
+        }
+        if (!lostRecords.isEmpty()) {
+            throw new Stop(Stage.SAVE, "не подтверждены записи ревью, циклы " + lostRecords);
+        }
         List<String> report = buildReport(review);
         Evidence evidence = new Evidence(approvedPlan, reviewedFingerprint, List.copyOf(cycles), review, report);
         Set<Artifact> saved = call(Stage.SAVE, "сохранение результатов", () -> in.evidence().save(dir, evidence));

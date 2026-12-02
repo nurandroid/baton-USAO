@@ -107,6 +107,28 @@ public record Integrations(
         /** Сохраняет выполненную работу, журналы и причину остановки. */
         default void saveStopped(Path dir, StoppedEvidence stopped) throws Exception {
         }
+
+        /** Сохраняет вердикт и все замечания полученного ревью сразу после его получения. */
+        default void saveReview(Path dir, ReviewRecord record) throws Exception {
+        }
+
+        /** Возвращает циклы, для которых запись ревью на диске отсутствует. По умолчанию пропусков нет. */
+        default List<Integer> missingReviewRecords(Path dir, java.util.Collection<Integer> cycles)
+                throws Exception {
+            return List.of();
+        }
+
+        /**
+         * Сохраняет полный stdout и stderr вызовов CLI, закончившихся сбоем, и освобождает временные файлы
+         * захвата. Не создаёт целевую папку. Возвращает строки для терминала; не бросает исключений.
+         */
+        default List<String> saveCliOutput(Path dir) {
+            return List.of();
+        }
+    }
+
+    /** Ревью одного цикла с привязкой к ТЗ и проверенному отпечатку прототипа. */
+    public record ReviewRecord(int cycle, String specFile, String specSha256, String fingerprint, Review review) {
     }
 
     /** Команда обязательной проверки из утверждённого плана; успех — только код 0. */

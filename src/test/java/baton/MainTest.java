@@ -167,4 +167,29 @@ class MainTest {
             }
         }
     }
+
+    @Test
+    void consoleOutputIsDuplicatedToUtf8FileInEvidenceFolderRegardlessOfConsoleCharset() throws Exception {
+        Path spec = tmp.resolve("tz.md");
+        Files.writeString(spec, "ТЗ");
+        Path proto = tmp.resolve("proto");
+        java.nio.charset.Charset cp866 = java.nio.charset.Charset.forName("IBM866");
+        ByteArrayOutputStream raw = new ByteArrayOutputStream();
+        PrintStream console = new PrintStream(raw, true, cp866);
+
+        int code = Main.run(new String[] {spec.toString(), proto.toString()}, console, tmp.resolve("run.lock"),
+                Map.of("OPENAI_API_KEY", "sk-секрет", "BATON_SETTINGS", settingsFile()));
+
+        assertEquals(1, code);
+        assertFalse(Files.exists(proto), "целевая папка не создана");
+        Path folder;
+        try (var runs = Files.list(tmp.resolve("proto.baton"))) {
+            folder = runs.findFirst().orElseThrow();
+        }
+        String file = Files.readString(folder.resolve("console.txt"), StandardCharsets.UTF_8);
+        assertEquals(raw.toString(cp866), new String(file.getBytes(cp866), cp866),
+                "файл — тот же текст, что показан в консоли, но без потерь символов вне её кодировки");
+        assertTrue(file.contains("ОСТАНОВКА на этапе CLI") && file.contains("OPENAI_API_KEY"), file);
+        assertFalse(file.contains("sk-секрет"));
+    }
 }

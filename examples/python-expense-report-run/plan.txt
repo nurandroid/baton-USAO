@@ -1,0 +1,13 @@
+1. Создать expense_report.py на стандартной библиотеке Python. Утилита принимает путь к CSV, читает файл в UTF‑8 через csv, проверяет заголовок category,amount и валидирует каждую строку. Для сумм проверяет десятичную запись с точкой и максимум двумя знаками после неё, затем использует Decimal с достаточной точностью для сложения без округления.
+2. После успешной обработки всего файла вывести категории в алфавитном порядке, затем строку «Итого». Все суммы вывести с двумя знаками после точки. При недоступном файле, пустой категории, отрицательной или некорректной сумме вывести понятную ошибку в stderr, завершиться с ненулевым кодом и оставить stdout пустым.
+3. Добавить example.csv с заголовком и тремя строками из ТЗ. В README.md описать локальный запуск из корня проекта командой `python expense_report.py example.csv` и привести ожидаемый вывод.
+4. В tests/ добавить тесты unittest на группировку, алфавитный порядок, точность, формат вывода и общий итог. Проверить ошибки ввода, включая ошибку после валидной строки, с проверкой stderr, ненулевого кода и пустого stdout. После тестов запустить утилиту на example.csv и сверить stdout с тремя строками: «Книги: 10.30», «Транспорт: 2.50», «Итого: 12.80».
+
+Обязательные проверки:
+- unit-tests: C:\Users\<user>\AppData\Local\Microsoft\WindowsApps\python.exe -m unittest discover -s tests [таймаут 30 с]
+- example-output: C:\Users\<user>\AppData\Local\Microsoft\WindowsApps\python.exe -X utf8 -c "import subprocess, sys
+result = subprocess.run([sys.executable, '-X', 'utf8', 'expense_report.py', 'example.csv'], capture_output=True, encoding='utf-8', check=True)
+expected = 'Книги: 10.30\nТранспорт: 2.50\nИтого: 12.80\n'
+if result.stdout != expected or result.stderr:
+    raise SystemExit(f'Unexpected output: stdout={result.stdout!r}, stderr={result.stderr!r}')
+print(result.stdout, end='')" [таймаут 30 с]

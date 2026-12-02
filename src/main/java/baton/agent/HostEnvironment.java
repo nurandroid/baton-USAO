@@ -73,7 +73,7 @@ public final class HostEnvironment implements Environment {
             String exe = c.executable();
             if (isProjectFile(exe)) {
                 Path p = Path.of(exe);
-                if (p.isAbsolute() && !Files.isRegularFile(p)) {
+                if (p.isAbsolute() && !CommandChecks.isLaunchableFile(p)) {
                     problems.add("не найден файл " + exe + " (команда " + c.id() + ")");
                 }
                 continue;

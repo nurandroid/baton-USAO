@@ -2,6 +2,7 @@ package baton.agent;
 
 import baton.pipeline.Integrations.Preflight;
 import baton.pipeline.Integrations.PreflightResult;
+import baton.proc.CallLog;
 import baton.proc.CancelToken;
 import baton.proc.ProcessRunner;
 import java.nio.file.Path;
@@ -25,8 +26,13 @@ public final class CliPreflight implements Preflight {
     private final Path scratch;
 
     public CliPreflight(CliConfig config, ProcessRunner runner, CancelToken cancel, Map<String, String> env) {
+        this(config, runner, cancel, env, CallLog.none());
+    }
+
+    public CliPreflight(CliConfig config, ProcessRunner runner, CancelToken cancel, Map<String, String> env,
+                        CallLog log) {
         this.config = config;
-        this.process = new AgentProcess(runner, cancel);
+        this.process = new AgentProcess(runner, cancel, log);
         this.env = env;
         this.scratch = config.scratchBase();
     }
@@ -59,6 +65,7 @@ public final class CliPreflight implements Preflight {
             facts.add("Codex CLI: " + codexVersion);
             String status = status("Codex CLI", config.codex(), List.of("login", "status"), problems);
             if (status != null && !status.toLowerCase().contains("chatgpt")) {
+                process.failLast("вход через подписку ChatGPT не подтверждён");
                 problems.add("Codex CLI не выполнил вход через подписку ChatGPT");
             }
         }
@@ -66,7 +73,11 @@ public final class CliPreflight implements Preflight {
             facts.add("Claude Code: " + claudeVersion);
             String status = status("Claude Code", config.claude(), List.of("auth", "status"), problems);
             if (status != null) {
+                int before = problems.size();
                 checkClaudeAuth(status, problems);
+                if (problems.size() > before) {
+                    process.failLast(problems.get(problems.size() - 1));
+                }
             }
         }
         return new PreflightResult(problems, facts);
@@ -74,9 +85,10 @@ public final class CliPreflight implements Preflight {
 
     private String version(String name, List<String> cmd, List<String> problems) throws Exception {
         try {
-            String out = process.run(cmd, List.of("--version"), scratch, null, config.timeout(),
-                    name + " --version").stdout().strip();
+            String out = process.run("CLI", "версия " + name, cmd, List.of("--version"), scratch, null,
+                    config.timeout(), name + " --version").stdout().strip();
             if (out.isEmpty()) {
+                process.failLast("версия не определена (пустой вывод)");
                 problems.add(name + ": версия не определена");
                 return null;
             }
@@ -89,7 +101,8 @@ public final class CliPreflight implements Preflight {
 
     private String status(String name, List<String> cmd, List<String> args, List<String> problems) throws Exception {
         try {
-            var r = process.run(cmd, args, scratch, null, config.timeout(), name + " " + String.join(" ", args));
+            var r = process.run("CLI", "вход " + name, cmd, args, scratch, null, config.timeout(),
+                    name + " " + String.join(" ", args));
             return r.stdout() + "\n" + r.stderr();
         } catch (AgentFailure e) {
             problems.add(name + ": вход не подтверждён — " + e.getMessage());

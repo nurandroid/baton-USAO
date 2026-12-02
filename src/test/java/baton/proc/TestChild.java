@@ -58,6 +58,10 @@ public final class TestChild {
                 }
             }
             case "touch" -> Files.writeString(Path.of(args[1]), "создано");
+            case "mkdirs-and-touch" -> {
+                Files.createDirectories(Path.of(args[1]).getParent());
+                Files.writeString(Path.of(args[1]), "пересобрано");
+            }
             case "delete" -> Files.delete(Path.of(args[1]));
             case "require" -> System.exit(Files.exists(Path.of(args[1])) ? 0
                     : (args.length > 2 ? Integer.parseInt(args[2]) : 1));
@@ -75,6 +79,20 @@ public final class TestChild {
                 } else {
                     mid.waitFor();
                 }
+            }
+            case "flood" -> {
+                // большой вывод в оба потока: НАЧАЛО, args[1] символов, КОНЕЦ; затем код выхода args[2]
+                int n = Integer.parseInt(args[1]);
+                out.println("НАЧАЛО-STDOUT");
+                err.println("НАЧАЛО-STDERR");
+                String line = "x".repeat(99) + "\n";
+                for (int i = 0; i < n / 100; i++) {
+                    out.print(line);
+                    err.print(line);
+                }
+                out.println("КОНЕЦ-STDOUT");
+                err.println("КОНЕЦ-STDERR");
+                System.exit(Integer.parseInt(args[2]));
             }
             case "see" -> out.println(Files.exists(Path.of(args[1])) ? "есть" : "нет");
             default -> System.exit(99);

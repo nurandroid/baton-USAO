@@ -377,4 +377,50 @@ class CommandChecksTest {
         assertTrue(byId(r, "build").details().contains("отмена"), byId(r, "build").details());
         assertEquals(Status.SKIPPED, byId(r, "next").status());
     }
+
+    @Test
+    void buildOutputDirectoryLeftByExecutorIsNotCopiedAndDoesNotCountAsSourceDamage() throws Exception {
+        Files.createDirectories(proto.resolve("target"));
+        Files.writeString(proto.resolve("target/app.jar"), "старая сборка");
+        List<CheckResult> r = checks.run(proto, List.of(cmd("stale", "see", "target/app.jar"),
+                cmd("rebuild", "mkdirs-and-touch", "target/app.jar")));
+        assertEquals(Status.PASSED, byId(r, "stale").status());
+        assertTrue(byId(r, "stale").stdout().contains("нет"), "устаревшая сборка в копию не попала");
+        assertEquals("старая сборка", Files.readString(proto.resolve("target/app.jar")), "оригинал не затронут");
+    }
+
+    @Test
+    void absoluteLaunchablePathIsAcceptedEvenWhenItIsAnAppExecutionAliasNotARegularFile() throws Exception {
+        assertTrue(CommandChecks.isLaunchableFile(Path.of(ChildCommand.java())));
+        assertFalse(CommandChecks.isLaunchableFile(tmp.resolve("нет-такого.exe")));
+        assertFalse(CommandChecks.isLaunchableFile(tmp), "каталог — не исполняемый файл");
+    }
+
+    @Test
+    void absoluteMicrosoftStorePythonAliasIsLaunchableWhenPresent() throws Exception {
+        String local = System.getenv("LOCALAPPDATA");
+        Path alias = local == null ? null : Path.of(local, "Microsoft", "WindowsApps", "python.exe");
+        org.junit.jupiter.api.Assumptions.assumeTrue(alias != null
+                        && Files.exists(alias, java.nio.file.LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(alias),
+                "ярлык Microsoft Store python.exe отсутствует на этой машине (нужен %LOCALAPPDATA%\\Microsoft\\"
+                        + "WindowsApps\\python.exe, не обычный файл); проверка пропущена");
+        assertTrue(CommandChecks.isLaunchableFile(alias), "ярлык приложения Windows запускается");
+        boolean worked;
+        try {
+            Process probe = new ProcessBuilder(alias.toString(), "--version").redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+            worked = probe.waitFor(30, java.util.concurrent.TimeUnit.SECONDS) && probe.exitValue() == 0;
+            if (!worked) {
+                probe.destroyForcibly();
+            }
+        } catch (java.io.IOException e) {
+            worked = false; // Windows отказал в запуске ярлыка
+        }
+        org.junit.jupiter.api.Assumptions.assumeTrue(worked,
+                "ярлык Microsoft Store python.exe есть, но `python --version` по нему не работает (Python не "
+                        + "установлен, ярлык-заглушка); проверка пропущена");
+        List<CheckResult> r = checks.run(proto, List.of(new CheckCommand("py", alias.toString(),
+                List.of("--version"), Duration.ofSeconds(30))));
+        assertEquals(Status.PASSED, byId(r, "py").status(), byId(r, "py").details());
+    }
 }

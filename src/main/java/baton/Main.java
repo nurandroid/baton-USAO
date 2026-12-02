@@ -7,9 +7,11 @@ import baton.agent.CodexRoles;
 import baton.agent.HostEnvironment;
 import baton.pipeline.BatonCli;
 import baton.pipeline.CommandChecks;
+import baton.pipeline.ConsoleCopy;
 import baton.pipeline.DiskEvidenceStore;
 import baton.pipeline.Integrations;
 import baton.pipeline.TreeFingerprint;
+import baton.proc.CallLog;
 import baton.proc.CancelToken;
 import baton.proc.ProcessRunner;
 import java.io.PrintStream;
@@ -44,30 +46,46 @@ public final class Main {
         return code != 0 && !jvmShuttingDown;
     }
 
+    /** Если папка доказательств не создавалась (ранняя остановка), создаётся ради console.txt. */
+    private static void finishConsoleCopy(String[] args, ConsoleCopy copy, DiskEvidenceStore evidence) {
+        try {
+            if (args.length == 2 && !copy.attached()) {
+                evidence.runFolder(Path.of(args[1]));
+            }
+        } catch (Exception e) {
+            // копия консоли — только удобство: остановка и её причина уже показаны
+        }
+    }
+
     static int run(String[] args, PrintStream out) {
         return run(args, out, BatonCli.defaultLockFile(), System.getenv());
     }
 
-    static int run(String[] args, PrintStream out, Path lockFile, Map<String, String> env) {
+    static int run(String[] args, PrintStream consoleOut, Path lockFile, Map<String, String> env) {
         if (args.length == 0) {
-            out.println("БАТОН");
+            consoleOut.println("БАТОН");
             return 0;
         }
+        // Вывод дублируется в console.txt (UTF-8) папки доказательств, независимо от кодовой страницы консоли.
+        ConsoleCopy copy = new ConsoleCopy(consoleOut, consoleOut.charset());
+        PrintStream out = new PrintStream(copy, true, java.nio.charset.StandardCharsets.UTF_8);
         CancelToken cancel = new CancelToken();
         CliConfig config = CliConfig.fromEnvironment(env);
         ProcessRunner runner = new ProcessRunner();
         Path tempBase = Path.of(System.getProperty("java.io.tmpdir"));
-        DiskEvidenceStore evidence = new DiskEvidenceStore(Clock.systemUTC());
-        CodexRoles codex = new CodexRoles(config, runner, cancel);
+        CallLog callLog = new CallLog(tempBase);
+        DiskEvidenceStore evidence = new DiskEvidenceStore(Clock.systemUTC(), callLog);
+        evidence.onRunFolder(folder -> copy.attach(folder.resolve("console.txt")));
+        CodexRoles codex = new CodexRoles(config, runner, cancel, callLog);
         Integrations wired = new Integrations(
                 codex.architect(),
                 new HostEnvironment(runner, cancel, tempBase),
-                new ClaudeExecutor(config, runner, cancel),
+                new ClaudeExecutor(config, runner, cancel, callLog),
                 new CommandChecks(runner, tempBase, cancel, evidence),
                 codex.reviewer(),
                 new TreeFingerprint(),
                 evidence,
-                new CliPreflight(config, runner, cancel, env));
+                new CliPreflight(config, runner, cancel, env, callLog));
 
         // Ctrl+C: прекратить переходы и дождаться подтверждённой остановки дерева текущего вызова.
         Thread worker = Thread.currentThread();
@@ -84,6 +102,7 @@ public final class Main {
         try {
             return BatonCli.run(args, System.in, out, wired, lockFile, cancel);
         } finally {
+            finishConsoleCopy(args, copy, evidence);
             try {
                 Runtime.getRuntime().removeShutdownHook(hook);
             } catch (IllegalStateException ignored) {

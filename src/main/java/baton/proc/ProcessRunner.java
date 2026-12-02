@@ -7,6 +7,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -62,6 +63,11 @@ public class ProcessRunner {
     }
 
     public ProcessResult run(ProcessRequest req, CancelToken cancel) {
+        return run(req, cancel, null);
+    }
+
+    /** Как {@link #run(ProcessRequest, CancelToken)}, дополнительно сохраняя оба потока целиком в файлы. */
+    public ProcessResult run(ProcessRequest req, CancelToken cancel, OutputCapture capture) {
         if (cancel != null && cancel.isCancelled()) {
             return new ProcessResult(Outcome.CANCELLED, -1, "", "", true, List.of(), "отмена до запуска процесса");
         }
@@ -92,8 +98,10 @@ public class ProcessRunner {
         Set<ProcessHandle> tracked = ConcurrentHashMap.newKeySet();
         tracked.add(process.toHandle());
         Instant launched = launchedAt;
-        Capture out = new Capture(process.getInputStream());
-        Capture err = new Capture(process.getErrorStream());
+        Capture out = new Capture(tee(process.getInputStream(), capture == null ? null : capture.stdoutFile(),
+                capture == null ? null : capture::stdoutFailed));
+        Capture err = new Capture(tee(process.getErrorStream(), capture == null ? null : capture.stderrFile(),
+                capture == null ? null : capture::stderrFailed));
         Thread outThread = null;
         Thread errThread = null;
 
@@ -218,6 +226,62 @@ public class ProcessRunner {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    private static InputStream tee(InputStream in, Path file, java.util.function.Consumer<String> failed) {
+        if (file == null) {
+            return in;
+        }
+        java.io.OutputStream sink;
+        try {
+            sink = java.nio.file.Files.newOutputStream(file);
+        } catch (IOException | RuntimeException e) {
+            failed.accept("файл захвата не открыт: " + e.getMessage());
+            return in;
+        }
+        return new java.io.FilterInputStream(in) {
+            private boolean broken;
+
+            private void write(byte[] b, int off, int len) {
+                if (broken || len <= 0) {
+                    return;
+                }
+                try {
+                    sink.write(b, off, len);
+                } catch (IOException | RuntimeException e) {
+                    broken = true;
+                    failed.accept("запись прервана: " + e.getMessage());
+                }
+            }
+
+            @Override
+            public int read() throws IOException {
+                int c = super.read();
+                if (c >= 0) {
+                    write(new byte[] {(byte) c}, 0, 1);
+                }
+                return c;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                int n = super.read(b, off, len);
+                if (n > 0) {
+                    write(b, off, n);
+                }
+                return n;
+            }
+
+            @Override
+            public void close() throws IOException {
+                try {
+                    sink.close();
+                } catch (IOException | RuntimeException e) {
+                    failed.accept("закрытие файла: " + e.getMessage());
+                }
+                super.close();
+            }
+        };
     }
 
     /** Читает поток целиком в UTF-8, сохраняя не более предела символов. */

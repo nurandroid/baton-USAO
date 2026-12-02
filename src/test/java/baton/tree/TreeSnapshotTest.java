@@ -237,4 +237,32 @@ class TreeSnapshotTest {
             Files.delete(junction);
         }
     }
+
+    @Test
+    void buildOutputDirectoriesAreNotPartOfSnapshotFingerprintOrCopy() throws Exception {
+        Path a = tree("a");
+        Path b = tree("b");
+        write(a.resolve("src/Main.java"), "class A {}");
+        write(b.resolve("src/Main.java"), "class A {}");
+        Files.createDirectories(b.resolve("pkg"));
+        write(a.resolve("target/app.jar"), "собрано");
+        write(a.resolve("pkg/__pycache__/m.pyc"), "байты");
+        write(a.resolve(".pytest_cache/v/x"), "кэш");
+        assertEquals(fp(a), fp(b), "каталоги сборки не меняют отпечаток");
+        Path copy = tmp.resolve("copy");
+        TreeCopy.copy(a, copy);
+        assertFalse(Files.exists(copy.resolve("target")) || Files.exists(copy.resolve("pkg/__pycache__"))
+                || Files.exists(copy.resolve(".pytest_cache")));
+        assertTrue(Files.exists(copy.resolve("pkg")) && Files.exists(copy.resolve("src/Main.java")));
+        assertEquals(fp(a), fp(copy));
+    }
+
+    @Test
+    void sourceDirectoryNamedTargetBelowRootIsStillTracked() throws Exception {
+        Path a = tree("a");
+        Path b = tree("b");
+        write(a.resolve("src/target/Data.java"), "class D {}");
+        write(b.resolve("src/target/Data.java"), "class E {}");
+        assertNotEquals(fp(a), fp(b));
+    }
 }

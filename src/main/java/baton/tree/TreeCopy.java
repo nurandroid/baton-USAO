@@ -13,12 +13,19 @@ public final class TreeCopy {
     }
 
     public static void copy(Path source, Path target) throws IOException {
+        copy(source, source, target);
+    }
+
+    private static void copy(Path root, Path source, Path target) throws IOException {
         Files.createDirectories(target);
         try (Stream<Path> children = Files.list(source)) {
             for (Path child : (Iterable<Path>) children::iterator) {
                 Path dest = target.resolve(child.getFileName().toString());
                 if (Files.isDirectory(child, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                    copy(child, dest);
+                    if (TreeSnapshot.isGenerated(root.relativize(child).toString())) {
+                        continue; // каталог сборки не переносится: проверка соберёт его заново
+                    }
+                    copy(root, child, dest);
                 } else {
                     Files.copy(child, dest, StandardCopyOption.COPY_ATTRIBUTES);
                 }

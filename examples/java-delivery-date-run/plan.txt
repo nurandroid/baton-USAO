@@ -1,0 +1,8 @@
+1. Создать Maven-проект на Java 25 с Maven Wrapper, JUnit и исполняемым JAR `target/delivery-date.jar`.
+2. Реализовать CLI с двумя аргументами. Проверять точный формат `YYYY-MM-DD`, существование даты и неотрицательный целочисленный срок. При нуле вернуть исходную дату. Для положительного срока начать отсчёт со следующего календарного дня и учитывать только понедельник–пятницу. При успехе вывести одну дату в stdout и завершиться с кодом 0. При ошибке ввода вывести понятное сообщение в stderr и завершиться с ненулевым кодом.
+3. Добавить тесты JUnit на переход через выходные, нулевой срок, неверную дату, отрицательный срок и неверное число аргументов. Для ошибок проверить stderr и ненулевой код. В `README.md` указать требование Java 25, команду сборки `mvnw.cmd verify`, команду запуска `java -jar target/delivery-date.jar 2026-12-04 2` и ожидаемый результат `2026-12-08`.
+4. Выполнить проверки из корня проекта по порядку. После `verify` запустить собранный JAR и проверить код 0 и единственную строку `2026-12-08` в stdout.
+
+Обязательные проверки:
+- maven-verify: mvnw.cmd verify [таймаут 300 с]
+- jar-delivery-date: C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $deliveryOutput = @(java -jar target/delivery-date.jar 2026-12-04 2); $deliveryExitCode = $LASTEXITCODE; if ($deliveryExitCode -ne 0) { exit $deliveryExitCode }; if ($deliveryOutput.Count -ne 1 -or $deliveryOutput[0] -cne '2026-12-08') { [Console]::Error.WriteLine('Expected exactly one stdout line: 2026-12-08'); exit 1 }; $deliveryOutput; exit 0" [таймаут 30 с]

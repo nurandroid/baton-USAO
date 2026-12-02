@@ -219,4 +219,37 @@ class DiskEvidenceStoreTest {
         lost.append(proto, 1, a);
         assertFalse(lost.save(proto, full).contains(Artifact.CHECK_RESULTS), "потеряна запись b");
     }
+
+    @Test
+    void cliOutputWriteFailureOfOneStreamReportsWhatIsAvailableAndKeepsReason() throws Exception {
+        baton.proc.CallLog log = new baton.proc.CallLog(Files.createDirectories(tmp.resolve("spill")));
+        DiskEvidenceStore store = new DiskEvidenceStore(fixed, log);
+        baton.proc.CallLog.Call call = log.begin("PLAN", "архитектор");
+        Files.writeString(call.capture().stdoutFile(), "полный stdout");
+        Files.delete(call.capture().stderrFile()); // stderr сохранить не удастся
+        call.fail("код выхода 3");
+        List<String> lines = store.saveCliOutput(proto);
+        String text = String.join("\n", lines);
+        assertTrue(text.contains("код выхода 3"), text);
+        assertTrue(text.contains("stdout: ") && text.contains(".stdout.txt"), text);
+        assertTrue(text.contains("stderr: сохранить не удалось"), text);
+        Path folder = store.runFolder(proto);
+        assertEquals("полный stdout", Files.readString(folder.resolve("cli-01-PLAN-архитектор.stdout.txt")));
+        assertFalse(Files.exists(folder.resolve("cli-01-PLAN-архитектор.stderr.txt")));
+        assertTrue(Files.readString(folder.resolve("cli-failures.txt")).contains("код выхода 3"));
+    }
+
+    @Test
+    void cliOutputOfSuccessfulCallsIsNotKeptAndTempFilesAreRemoved() throws Exception {
+        Path spill = Files.createDirectories(tmp.resolve("spill2"));
+        baton.proc.CallLog log = new baton.proc.CallLog(spill);
+        DiskEvidenceStore store = new DiskEvidenceStore(fixed, log);
+        baton.proc.CallLog.Call call = log.begin("CLI", "версия");
+        Files.writeString(call.capture().stdoutFile(), "1.0");
+        assertTrue(store.saveCliOutput(proto).isEmpty());
+        try (Stream<Path> s = Files.list(spill)) {
+            assertEquals(0, s.count(), "временные файлы удалены");
+        }
+        assertFalse(Files.exists(tmp.resolve("proto.baton")), "папка доказательств без сбоев не создаётся");
+    }
 }

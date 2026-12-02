@@ -166,11 +166,27 @@ public final class CommandChecks implements Integrations.Checks {
                 || name.startsWith("mvnw") || name.startsWith("gradlew");
     }
 
+    /**
+     * Абсолютный путь к запускаемому файлу: обычный файл либо ярлык приложения Windows (app execution alias, например
+     * {@code WindowsApps\python.exe}), который {@code isRegularFile} не считает файлом, но ОС запускает.
+     */
+    public static boolean isLaunchableFile(Path p) {
+        try {
+            return Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    && !Files.isDirectory(p, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     /** Файл проекта в копии прототипа (или абсолютный путь); {@code null}, если файла нет. */
     private static Path projectFile(String executable, Path copy) {
         try {
             Path p = Path.of(executable);
-            Path target = p.isAbsolute() ? p : copy.resolve(executable);
+            if (p.isAbsolute()) {
+                return isLaunchableFile(p) ? p : null;
+            }
+            Path target = copy.resolve(executable);
             return Files.isRegularFile(target) ? target : null;
         } catch (RuntimeException e) {
             return null;

@@ -290,4 +290,27 @@ class ProcessRunnerTest {
                 "процесс, начатый после выхода родителя (повторное использование PID), — посторонний");
         assertFalse(ProcessRunner.startedWithinRun(null, launched, exited), "неизвестное время старта — не трогаем");
     }
+    @Test
+    void captureKeepsBothStreamsFromTheStartBeyondMemoryBufferWhileParsingBufferStaysBounded() throws Exception {
+        OutputCapture capture = new OutputCapture(tmp.resolve("out.bin"), tmp.resolve("err.bin"));
+        ProcessResult r = runner.run(req(Duration.ofSeconds(60), null, "flood", "600000", "3"), null, capture);
+        assertEquals(3, r.exitCode());
+        assertTrue(r.stdout().endsWith("[вывод усечён]"), "буфер разбора ограничен");
+        String out = java.nio.file.Files.readString(capture.stdoutFile(), java.nio.charset.StandardCharsets.UTF_8);
+        String err = java.nio.file.Files.readString(capture.stderrFile(), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(out.startsWith("НАЧАЛО-STDOUT") && out.contains("КОНЕЦ-STDOUT") && out.length() > 600_000);
+        assertTrue(err.startsWith("НАЧАЛО-STDERR") && err.contains("КОНЕЦ-STDERR") && err.length() > 600_000);
+        assertEquals(null, capture.stdoutError());
+        assertEquals(null, capture.stderrError());
+    }
+
+    @Test
+    void captureWriteFailureIsRecordedAndDoesNotBreakTheRun() {
+        OutputCapture capture = new OutputCapture(tmp.resolve("нет-папки").resolve("out.bin"), tmp.resolve("err.bin"));
+        ProcessResult r = runner.run(req(Duration.ofSeconds(30), null, "exit", "0"), null, capture);
+        assertEquals(Outcome.EXITED, r.outcome());
+        assertTrue(r.stdout().contains("выход"), "обычный захват работает");
+        assertTrue(capture.stdoutError() != null && capture.stdoutError().contains("не открыт"));
+        assertEquals(null, capture.stderrError());
+    }
 }

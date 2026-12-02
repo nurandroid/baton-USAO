@@ -56,6 +56,7 @@ class AgentCliTest {
     List<String> settingsProblems = List.of();
     Path settingsFile;
     HostEnvironment.Locator locator;
+    java.util.function.Function<DiskEvidenceStore, Integrations.EvidenceStore> wrapEvidence;
 
     @BeforeEach
     void setUp() throws IOException {
@@ -131,18 +132,20 @@ class AgentCliTest {
                 fileOut.write(b, off, len);
             }
         }, true, StandardCharsets.UTF_8);
-        DiskEvidenceStore store = new DiskEvidenceStore(Clock.systemUTC());
-        CodexRoles codex = new CodexRoles(cfg, runner, cancel);
+        baton.proc.CallLog callLog = new baton.proc.CallLog(tempBase);
+        DiskEvidenceStore store = new DiskEvidenceStore(Clock.systemUTC(), callLog);
+        CodexRoles codex = new CodexRoles(cfg, runner, cancel, callLog);
+        Integrations.EvidenceStore evidenceForPipeline = wrapEvidence == null ? store : wrapEvidence.apply(store);
         Integrations in = new Integrations(
                 codex.architect(),
                 locator == null ? new HostEnvironment(runner, cancel, scratch)
                         : new HostEnvironment(runner, cancel, scratch, locator),
-                new ClaudeExecutor(cfg, runner, cancel),
+                new ClaudeExecutor(cfg, runner, cancel, callLog),
                 new CommandChecks(runner, tempBase, cancel, store),
                 codex.reviewer(),
                 new TreeFingerprint(),
-                store,
-                new CliPreflight(cfg, runner, cancel, env));
+                evidenceForPipeline,
+                new CliPreflight(cfg, runner, cancel, env, callLog));
         return BatonCli.run(new String[] {spec.toString(), proto.toString()}, answer(), out, in, lock,
                 cancel);
     }
@@ -190,7 +193,7 @@ class AgentCliTest {
         assertEquals(proto.toRealPath().toString(), Path.of(Json.string(executor, "cwd")).toRealPath().toString(),
                 "Claude запускается в рабочей папке прототипа (путь с пробелами)");
         assertTrue(ea.containsAll(List.of("-p", "--output-format", "json", "--json-schema",
-                "--no-session-persistence", "--model", "claude-exec", "--effort", "medium", "--allowedTools",
+                "--no-session-persistence", "--permission-mode", "bypassPermissions", "--model", "claude-exec", "--effort", "medium", "--allowedTools",
                 "--disallowedTools")));
         assertTrue(ea.contains("Bash(git:*)") && ea.contains("Bash"), "сборка разрешена, git запрещён");
         assertTrue(Json.string(executor, "stdin").contains(SPEC));
@@ -602,6 +605,297 @@ class AgentCliTest {
             assertEquals("claude-exec", a.get(a.indexOf("--model") + 1), "исполнитель, вызов " + i);
             assertEquals("medium", a.get(a.indexOf("--effort") + 1), "исполнитель, вызов " + i);
         }
+    }
+
+    // ---------- этап 3: полный вывод CLI при сбое и записи ревью ----------
+
+    private static final int FLOOD = 600_000; // больше прежнего буфера запускателя (262 144 символа)
+
+    private Path evidenceFolder() throws IOException {
+        try (var s = Files.list(tmp.resolve("папка с пробелами.baton"))) {
+            return s.filter(Files::isDirectory).findFirst().orElseThrow();
+        }
+    }
+
+    private String cliFile(String stage, String stream) throws IOException {
+        try (var s = Files.list(evidenceFolder())) {
+            Path f = s.filter(p -> p.getFileName().toString()
+                    .matches("cli-\\d+-" + stage + "-.*\\." + stream + "\\.txt")).findFirst().orElseThrow(
+                            () -> new AssertionError("нет файла " + stage + "/" + stream + " в " + out()));
+            return Files.readString(f, StandardCharsets.UTF_8);
+        }
+    }
+
+    private void assertBothStreamsComplete(String stage) throws IOException {
+        String so = cliFile(stage, "stdout");
+        String se = cliFile(stage, "stderr");
+        assertTrue(so.contains("НАЧАЛО-STDOUT") && so.contains("КОНЕЦ-STDOUT") && so.length() > FLOOD, "stdout " + stage);
+        assertTrue(se.contains("НАЧАЛО-STDERR") && se.contains("КОНЕЦ-STDERR") && se.length() > FLOOD, "stderr " + stage);
+        assertTrue(out().contains("cli-") && out().contains(".stdout.txt") && out().contains(".stderr.txt"),
+                "терминал показывает пути: " + out());
+    }
+
+    private static Map<String, Object> flooded(Map<String, Object> behavior) {
+        behavior.put("flood", (long) FLOOD);
+        return behavior;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0, PLAN", "1, EXECUTE", "2, REVIEW"})
+    void nonZeroExitKeepsBothStreamsFullyBeyondOldBuffer(int role, String stage) throws Exception {
+        Map<String, Object>[] good = goodCalls();
+        for (int i = 0; i < 3; i++) {
+            stub.call(i == role ? flooded(StubCli.with(StubCli.with(StubCli.mode("exit"), "code", 3L), "stderr",
+                    "сбой CLI")) : good[i]);
+        }
+        assertEquals(1, run(), out());
+        assertBothStreamsComplete(stage);
+        assertTrue(out().contains("код выхода 3"), "исходная причина показана: " + out());
+        assertFalse(out().contains("PASS\n"));
+        if (role == 0) {
+            assertFalse(Files.exists(proto), "целевая папка при раннем сбое не создана");
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0, PLAN", "1, EXECUTE", "2, REVIEW"})
+    void parseErrorWithExitCodeZeroKeepsBothStreams(int role, String stage) throws Exception {
+        Map<String, Object>[] good = goodCalls();
+        for (int i = 0; i < 3; i++) {
+            stub.call(i == role ? flooded(StubCli.with(StubCli.mode("raw"), "text", "это не JSON")) : good[i]);
+        }
+        assertEquals(1, run(), out());
+        assertBothStreamsComplete(stage);
+        assertTrue(out().contains("некорректн"), out());
+        assertFalse(out().contains("PASS\n"));
+    }
+
+    @Test
+    void timeoutKeepsAvailableOutputAndGivesNoPass() throws Exception {
+        timeout = Duration.ofSeconds(6);
+        stub.call(StubCli.ok(StubCli.plan("verify")));
+        stub.call(flooded(StubCli.mode("hang")));
+        assertEquals(1, run(), out());
+        assertTrue(out().contains("таймаут"), out());
+        assertBothStreamsComplete("EXECUTE");
+        assertFalse(out().contains("PASS\n"));
+    }
+
+    @Test
+    void cancelKeepsAvailableOutputAndGivesNoPass() throws Exception {
+        stub.call(StubCli.ok(StubCli.plan("verify")));
+        stub.call(flooded(StubCli.mode("hang")));
+        Thread.ofVirtual().start(() -> {
+            try {
+                while (stub.agentCallsSafe() < 2) {
+                    Thread.sleep(100);
+                }
+                Thread.sleep(1500);
+            } catch (Exception ignored) {
+                Thread.currentThread().interrupt();
+            }
+            cancel.cancel();
+        });
+        assertEquals(1, run(), out());
+        assertTrue(out().contains("отмена"), out());
+        assertBothStreamsComplete("EXECUTE");
+        assertFalse(out().contains("PASS\n"));
+    }
+
+    @Test
+    void earlyAuthFailureOnCliStageKeepsOutputBesideTargetWithoutCreatingIt() throws Exception {
+        stub.data.put("codexAuth", "Not logged in");
+        happyCalls();
+        assertEquals(1, run(), out());
+        assertTrue(out().contains("ОСТАНОВКА на этапе CLI"), out());
+        assertTrue(cliFile("CLI", "stderr").contains("Not logged in"));
+        assertFalse(Files.exists(proto), "целевая папка не создана");
+        assertTrue(out().contains(".stderr.txt"), out());
+        assertEquals(0, stub.agentCalls().size());
+    }
+
+    @Test
+    void unconfirmedTreeSavesOutputKeepsLockAndStopsBeforeNextStage() throws Exception {
+        runner = new ProcessRunner(handles -> { }, Duration.ofMillis(500));
+        stub.call(flooded(StubCli.with(StubCli.ok(StubCli.plan("verify")), "mode", "okThenSpawn")));
+        assertEquals(1, run(), out());
+        assertTrue(Files.exists(lock));
+        assertTrue(out().contains("Замок оставлен: " + lock), out());
+        assertFalse(out().contains("Утвердить план"));
+        assertTrue(cliFile("PLAN", "stdout").contains("КОНЕЦ-STDOUT"));
+        assertFalse(Files.exists(proto));
+    }
+
+    @Test
+    void evidenceWriteFailureNeitherHidesReasonNorReleasesLock() throws Exception {
+        runner = new ProcessRunner(handles -> { }, Duration.ofMillis(500));
+        wrapEvidence = store -> new Integrations.EvidenceStore() {
+            @Override
+            public java.util.Set<Integrations.Artifact> save(Path dir, Integrations.Evidence evidence)
+                    throws Exception {
+                return store.save(dir, evidence);
+            }
+
+            @Override
+            public List<String> saveCliOutput(Path dir) {
+                throw new IllegalStateException("диск недоступен");
+            }
+        };
+        stub.call(flooded(StubCli.with(StubCli.ok(StubCli.plan("verify")), "mode", "okThenSpawn")));
+        assertEquals(1, run(), out());
+        assertTrue(out().contains("остановка процессов не подтверждена"), "исходная причина: " + out());
+        assertTrue(out().contains("Не удалось сохранить полный вывод CLI: диск недоступен"), out());
+        assertTrue(Files.exists(lock), "замок остаётся");
+        assertTrue(out().contains("Замок оставлен: " + lock), out());
+    }
+
+    @Test
+    void validUnableAndBlockingReviewAreNormalAnswersWithoutCliFailureFiles() throws Exception {
+        stub.call(StubCli.ok(StubCli.plan("verify"))).call(StubCli.implementCall());
+        stub.call(StubCli.ok(StubCli.review("CHANGES_REQUIRED", "правки", true, "дефект")));
+        stub.call(StubCli.ok(StubCli.executorDone()));
+        stub.call(StubCli.ok(StubCli.review("UNABLE", "нет доступа к файлам", false, null)));
+        assertEquals(1, run(), out());
+        assertTrue(out().contains("UNABLE"), out());
+        try (var s = Files.list(evidenceFolder())) {
+            assertTrue(s.noneMatch(p -> p.getFileName().toString().startsWith("cli-")), "файлов сбоя CLI нет");
+        }
+        assertFalse(out().contains("Полный вывод CLI"), out());
+    }
+
+    @Test
+    void everyReviewIsSavedWithCycleSpecHashAndFingerprint() throws Exception {
+        stub.call(StubCli.ok(StubCli.plan("verify"))).call(StubCli.implementCall());
+        stub.call(StubCli.ok(StubCli.review("CHANGES_REQUIRED", "README формальный", true,
+                "README без инструкции запуска")));
+        stub.call(StubCli.ok(StubCli.executorDone()));
+        stub.call(StubCli.ok(StubCli.reviewApproved()));
+        assertEquals(0, run(), out());
+        Path reviews = evidenceFolder().resolve("reviews");
+        String first = Files.readString(reviews.resolve("review-cycle-01.txt"), StandardCharsets.UTF_8);
+        String second = Files.readString(reviews.resolve("review-cycle-02.txt"), StandardCharsets.UTF_8);
+        String sha = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(SPEC.getBytes(StandardCharsets.UTF_8)));
+        String fingerprint = Files.readString(evidenceFolder().resolve("fingerprint.txt")).strip();
+        for (String text : List.of(first, second)) {
+            assertTrue(text.contains(spec.toString()) && text.contains(sha), text);
+            assertTrue(text.contains("Отпечаток проверенного прототипа: "), text);
+        }
+        assertTrue(first.contains("Цикл ревью: 1") && first.contains("CHANGES_REQUIRED")
+                && first.contains("[блокирующее] README без инструкции запуска"), first);
+        assertTrue(second.contains("Цикл ревью: 2") && second.contains("APPROVED"), second);
+        assertTrue(second.contains("Отпечаток проверенного прототипа: " + fingerprint), "итоговый отпечаток");
+        assertTrue(Files.size(evidenceFolder().resolve("review.txt")) > 0, "итоговое ревью в привычном месте");
+    }
+
+    // ---------- ревью 1 из 3: история ревью, повреждённый UTF-8, запрет записи в .git ----------
+
+    /** Хранилище, у которого запись ревью заданного цикла падает (fail) или молча не выполняется (skip). */
+    private static Integrations.EvidenceStore reviewRecordFault(DiskEvidenceStore store, int cycle, boolean fail) {
+        return new Integrations.EvidenceStore() {
+            @Override
+            public java.util.Set<Integrations.Artifact> save(Path dir, Integrations.Evidence evidence)
+                    throws Exception {
+                return store.save(dir, evidence);
+            }
+
+            @Override
+            public void saveStopped(Path dir, Integrations.StoppedEvidence stopped) throws Exception {
+                store.saveStopped(dir, stopped);
+            }
+
+            @Override
+            public void saveReview(Path dir, Integrations.ReviewRecord record) throws Exception {
+                if (record.cycle() == cycle) {
+                    if (fail) {
+                        throw new IOException("диск недоступен для записи ревью");
+                    }
+                    return; // запись молча потеряна
+                }
+                store.saveReview(dir, record);
+            }
+
+            @Override
+            public List<Integer> missingReviewRecords(Path dir, java.util.Collection<Integer> cycles)
+                    throws Exception {
+                return store.missingReviewRecords(dir, cycles);
+            }
+
+            @Override
+            public List<String> saveCliOutput(Path dir) {
+                return store.saveCliOutput(dir);
+            }
+        };
+    }
+
+    private void blockingThenApprovedReview() {
+        stub.call(StubCli.ok(StubCli.plan("verify"))).call(StubCli.implementCall());
+        stub.call(StubCli.ok(StubCli.review("CHANGES_REQUIRED", "README формальный", true, "README без запуска")));
+        stub.call(StubCli.ok(StubCli.executorDone()));
+        stub.call(StubCli.ok(StubCli.reviewApproved()));
+    }
+
+    @Test
+    void failedWriteOfFirstBlockingReviewRecordStopsBeforeFixWithCycleAndNoPass() throws Exception {
+        wrapEvidence = store -> reviewRecordFault(store, 1, true);
+        blockingThenApprovedReview();
+        assertEquals(1, run(), out());
+        assertTrue(out().contains("ОСТАНОВКА на этапе REVIEW"), out());
+        assertTrue(out().contains("цикл 1") && out().contains("диск недоступен для записи ревью"), out());
+        assertFalse(out().contains("[FIX]"), "исправление не запускалось");
+        assertFalse(out().contains("PASS\n"));
+        assertEquals(3, stub.agentCalls().size(), "архитектор, исполнитель и одно ревью");
+    }
+
+    @Test
+    void silentlyLostReviewRecordOfEarlierCycleBlocksPassBeforeSave() throws Exception {
+        wrapEvidence = store -> reviewRecordFault(store, 1, false);
+        blockingThenApprovedReview();
+        assertEquals(1, run(), out());
+        assertTrue(out().contains("ОСТАНОВКА на этапе SAVE"), out());
+        assertTrue(out().contains("записи ревью") && out().contains("[1]"), out());
+        assertFalse(out().contains("PASS\n"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0, PLAN", "2, REVIEW"})
+    void unreadableUtf8InCodexFinalFileKeepsBothStreamsAndStopsTechnically(int role, String stage) throws Exception {
+        Map<String, Object>[] good = goodCalls();
+        for (int i = 0; i < 3; i++) {
+            stub.call(i == role ? flooded(StubCli.mode("badUtf8")) : good[i]);
+        }
+        assertEquals(1, run(), out());
+        assertTrue(out().contains("ОСТАНОВКА на этапе " + stage), out());
+        assertBothStreamsComplete(stage);
+        assertFalse(out().contains("PASS\n"));
+        assertFalse(out().contains("[FIX]"), "раунд исправления не расходуется");
+    }
+
+    @Test
+    void unreadableFinalFileOfAnyKindMarksCallFailedAndKeepsItsCapture() throws Exception {
+        baton.proc.CallLog log = new baton.proc.CallLog(scratch);
+        AgentProcess process = new AgentProcess(runner, new CancelToken(), log);
+        process.beginForTest("PLAN", "архитектор");
+        Path notAFile = Files.createDirectories(scratch.resolve("as-dir"));
+        AgentFailure e = org.junit.jupiter.api.Assertions.assertThrows(AgentFailure.class, () -> CodexRoles.readFinal(process, notAFile, "архитектор"));
+        assertTrue(e.getMessage().contains("не прочитан"), e.getMessage());
+        assertEquals(1, log.failed().size(), "вызов помечен сбойным");
+    }
+
+    @Test
+    void claudeArgumentsForbidWritingAnywhereInGitDirectoriesButKeepMvnAndGitCommandBans() throws Exception {
+        CliConfig cfg = CliConfig.of(List.of("codex"), List.of("claude"), StubCli.settings(), Duration.ofSeconds(5),
+                scratch);
+        List<String> args = ClaudeExecutor.arguments(cfg);
+        List<String> denied = args.subList(args.indexOf("--disallowedTools") + 1, args.size());
+        for (String rule : List.of("Edit(**/.git/**)", "Write(**/.git/**)", "Edit(//**/.git/**)",
+                "Write(//**/.git/**)", "Bash(git:*)", "Bash(git *)", "PowerShell(git:*)", "PowerShell(git *)")) {
+            assertTrue(denied.contains(rule), rule + " в " + denied);
+        }
+        assertTrue(denied.stream().noneMatch(r -> r.contains(".mvn")), "запись в .mvn не запрещается");
+        List<String> allowed = args.subList(args.indexOf("--allowedTools") + 1, args.indexOf("--disallowedTools"));
+        assertTrue(allowed.containsAll(List.of("Edit", "Write", "Bash", "PowerShell")));
+        assertEquals("bypassPermissions", args.get(args.indexOf("--permission-mode") + 1));
     }
 
     private static void assertCodex(Map<String, Object> call, String model, String reasoning, String who)

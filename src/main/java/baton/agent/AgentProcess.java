@@ -2,6 +2,7 @@ package baton.agent;
 
 import baton.pipeline.Integrations.Cancelled;
 import baton.pipeline.Integrations.UnconfirmedTermination;
+import baton.proc.CallLog;
 import baton.proc.CancelToken;
 import baton.proc.ProcessRequest;
 import baton.proc.ProcessResult;
@@ -21,20 +22,57 @@ final class AgentProcess {
 
     private final ProcessRunner runner;
     private final CancelToken cancel;
+    private final CallLog log;
+    private CallLog.Call last;
 
     AgentProcess(ProcessRunner runner, CancelToken cancel) {
-        this.runner = runner;
-        this.cancel = cancel;
+        this(runner, cancel, CallLog.none());
     }
 
-    /** Возвращает результат только для подтверждённого завершения с кодом 0. */
+    AgentProcess(ProcessRunner runner, CancelToken cancel, CallLog log) {
+        this.runner = runner;
+        this.cancel = cancel;
+        this.log = log == null ? CallLog.none() : log;
+    }
+
+    /** Начинает учёт вызова без запуска процесса (для проверки обработки сбоев после запуска). */
+    void beginForTest(String stage, String role) {
+        last = log.begin(stage, role);
+    }
+
+    /** Помечает последний вызов сбоем: его потоки будут сохранены целиком. */
+    void failLast(String reason) {
+        if (last != null) {
+            last.fail(reason);
+        }
+    }
+
     ProcessResult run(List<String> prefix, List<String> args, Path cwd, String stdin, Duration timeout, String what)
+            throws UnconfirmedTermination, Cancelled, AgentFailure {
+        return run("-", what, prefix, args, cwd, stdin, timeout, what);
+    }
+
+    /** Возвращает результат только для подтверждённого завершения с кодом 0. Любое исключение помечает вызов сбоем. */
+    ProcessResult run(String stage, String role, List<String> prefix, List<String> args, Path cwd, String stdin,
+                      Duration timeout, String what) throws UnconfirmedTermination, Cancelled, AgentFailure {
+        last = log.begin(stage, role);
+        try {
+            return runChecked(prefix, args, cwd, stdin, timeout, what);
+        } catch (UnconfirmedTermination | Cancelled | AgentFailure e) {
+            last.fail(e.getMessage());
+            throw e;
+        }
+    }
+
+    private ProcessResult runChecked(List<String> prefix, List<String> args, Path cwd, String stdin,
+                                     Duration timeout, String what)
             throws UnconfirmedTermination, Cancelled, AgentFailure {
         List<String> all = new ArrayList<>(prefix.subList(1, prefix.size()));
         for (String a : args) {
             all.add(quoteForWindows(a));
         }
-        ProcessResult r = runner.run(new ProcessRequest(prefix.get(0), all, cwd, stdin, timeout), cancel);
+        ProcessResult r = runner.run(new ProcessRequest(prefix.get(0), all, cwd, stdin, timeout), cancel,
+                last.capture());
         if (!r.terminationConfirmed()) {
             throw new UnconfirmedTermination(what + ": " + r.detail());
         }

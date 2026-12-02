@@ -1,0 +1,60 @@
+# Цикл 1
+== unit-tests — PASSED
+команда: C:\Users\<user>\AppData\Local\Microsoft\WindowsApps\python.exe -m unittest discover -s tests
+код выхода: 0
+детали: код 0
+--- stdout ---
+
+--- stderr ---
+............
+----------------------------------------------------------------------
+Ran 12 tests in 0.997s
+
+OK
+
+== example-output — PASSED
+команда: C:\Users\<user>\AppData\Local\Microsoft\WindowsApps\python.exe -X utf8 -c "import subprocess, sys
+result = subprocess.run([sys.executable, '-X', 'utf8', 'expense_report.py', 'example.csv'], capture_output=True, encoding='utf-8', check=True)
+expected = 'Книги: 10.30\nТранспорт: 2.50\nИтого: 12.80\n'
+if result.stdout != expected or result.stderr:
+    raise SystemExit(f'Unexpected output: stdout={result.stdout!r}, stderr={result.stderr!r}')
+print(result.stdout, end='')"
+код выхода: 0
+детали: код 0
+--- stdout ---
+Книги: 10.30
+Транспорт: 2.50
+Итого: 12.80
+
+--- stderr ---
+
+# Цикл 2
+== unit-tests — PASSED
+команда: C:\Users\<user>\AppData\Local\Microsoft\WindowsApps\python.exe -m unittest discover -s tests
+код выхода: 0
+детали: код 0
+--- stdout ---
+
+--- stderr ---
+..............
+----------------------------------------------------------------------
+Ran 14 tests in 1.018s
+
+OK
+
+== example-output — PASSED
+команда: C:\Users\<user>\AppData\Local\Microsoft\WindowsApps\python.exe -X utf8 -c "import subprocess, sys
+result = subprocess.run([sys.executable, '-X', 'utf8', 'expense_report.py', 'example.csv'], capture_output=True, encoding='utf-8', check=True)
+expected = 'Книги: 10.30\nТранспорт: 2.50\nИтого: 12.80\n'
+if result.stdout != expected or result.stderr:
+    raise SystemExit(f'Unexpected output: stdout={result.stdout!r}, stderr={result.stderr!r}')
+print(result.stdout, end='')"
+код выхода: 0
+детали: код 0
+--- stdout ---
+Книги: 10.30
+Транспорт: 2.50
+Итого: 12.80
+
+--- stderr ---
+

@@ -84,6 +84,20 @@ public final class StubAgent {
                 Files.writeString(target, String.valueOf(w.getValue()), StandardCharsets.UTF_8);
             }
         }
+        if (b.get("flood") instanceof Number n) {
+            // большой вывод до основного поведения: НАЧАЛО, n символов, КОНЕЦ — в оба потока
+            out.println("НАЧАЛО-STDOUT");
+            err.println("НАЧАЛО-STDERR");
+            String line = "x".repeat(99) + "\n";
+            for (int i = 0; i < n.intValue() / 100; i++) {
+                out.print(line);
+                err.print(line);
+            }
+            out.println("КОНЕЦ-STDOUT");
+            err.println("КОНЕЦ-STDERR");
+            out.flush();
+            err.flush();
+        }
         switch (mode) {
             case "exit" -> {
                 err.println(b.getOrDefault("stderr", "ошибка"));
@@ -116,6 +130,11 @@ public final class StubAgent {
                 } else {
                     out.println(text);
                 }
+            }
+            case "badUtf8" -> {
+                // код 0, итоговый файл Codex непустой, но содержит повреждённую последовательность UTF-8
+                Files.write(Path.of(rest.get(rest.indexOf("-o") + 1)),
+                        new byte[] {'{', (byte) 0xFF, (byte) 0xFE, '}'});
             }
             case "noFile" -> {
                 // код 0, но итоговый файл не записан

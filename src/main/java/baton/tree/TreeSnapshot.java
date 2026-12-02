@@ -35,6 +35,17 @@ public final class TreeSnapshot {
         InputStream open(Path file) throws IOException;
     }
 
+    /**
+     * Каталоги, создаваемые сборкой и запуском, а не исполнителем: {@code target} в корне (Maven),
+     * {@code __pycache__} и {@code .pytest_cache} на любой глубине. Они не входят в снимок, отпечаток и копию:
+     * иначе проверка, пересобирающая артефакт, считалась бы порчей исходного файла.
+     */
+    public static boolean isGenerated(String relativePath) {
+        String rel = relativePath.replace('\\', '/');
+        String name = rel.substring(rel.lastIndexOf('/') + 1);
+        return rel.equals("target") || name.equals("__pycache__") || name.equals(".pytest_cache");
+    }
+
     private final Map<String, Entry> entries;
 
     private TreeSnapshot(Map<String, Entry> entries) {
@@ -142,6 +153,9 @@ public final class TreeSnapshot {
         for (Path child : children) {
             BasicFileAttributes attrs = attributes(child);
             String rel = root.relativize(child).toString().replace('\\', '/');
+            if (attrs.isDirectory() && !attrs.isSymbolicLink() && isGenerated(rel)) {
+                continue;
+            }
             if (attrs.isSymbolicLink() || attrs.isOther()) {
                 throw new TreeException("символическая ссылка, junction или особый элемент не поддерживается", child);
             } else if (attrs.isDirectory()) {
