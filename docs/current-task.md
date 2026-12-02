@@ -275,7 +275,7 @@ CLI: Codex CLI 0.172.0, Claude Code 2.1.329. Роли (из `console.txt` обо
 
 ### Заключение независимого ревью, раунд 2 из 3
 
-Ревьюер: Codex (read-only), раунд 2 из 3, текст дословно. Промпт: `/c/Users/Gulfira/AppData/Local/Temp/claude/478e647eb75fb179/e9164e75-3382-4fca-8618-853f832fbce6/scratchpad/review-prompt2.md`.
+Ревьюер: Codex (read-only), раунд 2 из 3, текст дословно. Промпт: `/c/Users/<user>/AppData/Local/Temp/claude/478e647eb75fb179/e9164e75-3382-4fca-8618-853f832fbce6/scratchpad/review-prompt2.md`.
 
 **Вердикт: CHANGES_REQUIRED**
 
@@ -313,7 +313,7 @@ CLI: Codex CLI 0.172.0, Claude Code 2.1.329. Роли (из `console.txt` обо
 
 ### Заключение независимого ревью, раунд 3 из 3
 
-Ревьюер: Codex `gpt-6.2-sol`, `medium`, read-only, раунд 3 из 3, текст дословно. Промпт: `C:/Users/Gulfira/AppData/Local/Temp/claude/478e647eb75fb179/e9164e75-3382-4fca-8618-853f832fbce6/scratchpad/review-prompt3.md`.
+Ревьюер: Codex `gpt-6.2-sol`, `medium`, read-only, раунд 3 из 3, текст дословно. Промпт: `C:/Users/<user>/AppData/Local/Temp/claude/478e647eb75fb179/e9164e75-3382-4fca-8618-853f832fbce6/scratchpad/review-prompt3.md`.
 
 **Вердикт: CHANGES_REQUIRED**
 
@@ -382,7 +382,11 @@ CLI: Codex CLI 0.172.0, Claude Code 2.1.329. Роли (из `console.txt` обо
 
 **Проверка всей истории Git** (22 коммита, все ветки; поиск по содержимому каждого коммита и по именам файлов):
 - Секреты не найдены: нет ключей и токенов (шаблоны `sk-`, `ghp_`, `github_pat_`, `AKIA`, `xox*`, `AIza`, закрытые ключи), нет присвоений `password/secret/api_key/token` со значением (совпадения — только имя переменной `MVNW_PASSWORD` в стандартном `mvnw`), нет файлов `.env`, ключей, хранилищ, `.jar`, `settings.json`, замков и папок `.baton`.
-- Личные данные, которые станут публичными: (1) автор и коммиттер всех 22 коммитов — `Nurlan Nurkhanov` с адресом электронной почты в метаданных коммитов; (2) логин GitHub `nurandroid` — в `docs/handoff.md` и `docs/current-task.md`; (3) имя пользователя Windows `Gulfira` — только в `docs/current-task.md` (пути рабочих файлов ревью и JDK); (4) локальный путь `D:\IdeaProject\baton-USAO` — в `docs/handoff.md`, `docs/current-task.md`, `docs/archive/03-file-formats.md` (и прежнем `docs/03-file-formats.md` в истории) и в журналах ревью `examples/*-run/reviews/*.txt`. Путей `C:\Users\…` в `examples/`, `src/` и README нет. История не переписывалась и файлы не редактировались; решение об очистке и переписывании истории — за владельцем.
+- Личные данные, которые станут публичными: (1) автор и коммиттер всех 22 коммитов — `Nurlan Nurkhanov` с адресом электронной почты в метаданных коммитов; (2) логин GitHub `nurandroid` — в `docs/handoff.md` и `docs/current-task.md`; (3) имя пользователя Windows `<user>` — только в `docs/current-task.md` (пути рабочих файлов ревью и JDK); (4) локальный путь `D:\IdeaProject\baton-USAO` — в `docs/handoff.md`, `docs/current-task.md`, `docs/archive/03-file-formats.md` (и прежнем `docs/03-file-formats.md` в истории) и в журналах ревью `examples/*-run/reviews/*.txt`. Путей `C:\Users\…` в `examples/`, `src/` и README нет. История не переписывалась и файлы не редактировались; решение об очистке и переписывании истории — за владельцем.
 - Репозиторий сейчас private (`docs/handoff.md`); до смены на public решить по пунктам 1–4.
 
 **Результат (02.12.2026).** Коммит `825e3aead349e61340de56b72a72fa06066883da` в `main`: CI success, https://github.com/nurandroid/baton-USAO/actions/runs/46859026943. Запись добавлена отдельным документным коммитом после зелёного CI.
+
+### Очистка перед публикацией (02.12.2026)
+
+По решению владельца в текущих файлах имя пользователя Windows заменено на `<user>` (затронут только `docs/current-task.md`; в `examples/` и других файлах имя не встречалось). История Git не переписывалась; имя и адрес автора, логин GitHub и пути `D:\IdeaProject` оставлены по решению владельца. Имя в уже опубликованных коммитах остаётся в истории.
