@@ -1,84 +1,89 @@
-# БАТОН
+# BATON
 
-БАТОН (MVP v0.1) принимает русскоязычное ТЗ, показывает план, получает утверждение владельца и доводит задачу до проверенного прототипа либо останавливается с указанием причины. План и ревью выполняет Codex CLI, реализацию и исправления — Claude Code. Работа идёт только по действующим подпискам, API-ключи не используются.
+**English** | [Русский](README.ru.md)
 
-## Требования
+BATON (MVP v0.1) takes a specification written in Russian, shows a plan, waits for the owner's approval, and then drives the task to a verified prototype, or stops and states the reason. Codex CLI plans and reviews; Claude Code implements and fixes. It works only through existing subscriptions; API keys are not used.
+
+## Requirements
 
 - Windows, Java 25.
-- Codex CLI и Claude Code CLI с выполненным входом через подписки (ChatGPT и claude.ai). Платное продолжение при исчерпании подписки должно быть отключено.
-- В окружении не должно быть `OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`: при их наличии БАТОН остановится до первого вызова CLI.
+- Codex CLI and Claude Code CLI, signed in through subscriptions (ChatGPT and claude.ai). Paid continuation after a subscription is exhausted must be turned off.
+- The environment must not contain `OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`: if any is set, BATON stops before the first CLI call.
 
-## Сборка
+## Build
 
 ```powershell
 .\mvnw.cmd verify
 ```
 
-Команда выполняется в PowerShell из корня проекта; `JAVA_HOME` должен указывать на JDK 25.
+Run it in PowerShell from the project root; `JAVA_HOME` must point to JDK 25.
 
-Сборка создаёт `target\baton-0.1.0-SNAPSHOT.jar`. Тесты идут на подставных CLI и подписок не расходуют.
+The build produces `target\baton-0.1.0-SNAPSHOT.jar`. Tests run against stub CLIs and do not spend any subscription.
 
-## Настройки ролей
+## Role settings
 
-Модели и уровни рассуждений ролей задаются файлом `%USERPROFILE%\.baton\settings.json` или путём в переменной `BATON_SETTINGS`. Образец — [docs/baton-settings.example.json](docs/baton-settings.example.json).
+Models and reasoning levels of the roles are set in `%USERPROFILE%\.baton\settings.json` or in the file named by the `BATON_SETTINGS` variable. Example: [docs/baton-settings.example.json](docs/baton-settings.example.json).
 
-Необязательные переменные: `BATON_CODEX` и `BATON_CLAUDE` — пути к CLI, `BATON_CALL_TIMEOUT_MINUTES` — таймаут одного вызова (по умолчанию 30).
+Optional variables: `BATON_CODEX` and `BATON_CLAUDE` are paths to the CLIs; `BATON_CALL_TIMEOUT_MINUTES` is the timeout of one call (default 30).
 
-## Запуск
+## Run
 
 ```powershell
 java -cp "target\baton-0.1.0-SNAPSHOT.jar" baton.Main "C:\work\spec.md" "C:\work\my-prototype"
 ```
 
-Замените `C:\work\spec.md` на путь к своему файлу ТЗ, а `C:\work\my-prototype` — на путь к новой или пустой папке прототипа. Пути с пробелами оставляйте в кавычках.
+Replace `C:\work\spec.md` with the path to your specification file and `C:\work\my-prototype` with the path to a new or empty prototype folder. Keep paths containing spaces in quotes.
 
-- Файл ТЗ — текст в UTF-8. Папка прототипа должна быть новой или пустой и находиться вне Git-репозитория.
-- БАТОН покажет план и команды обязательных проверок и спросит «Утвердить план? (да/нет)».
-- Отмена — **Ctrl+C**: БАТОН останавливает дерево процессов текущего вызова. Если остановка не подтверждена, он оставляет файл-замок `%USERPROFILE%\.baton\run.lock`, показывает его путь и не даёт начать новый запуск, пока файл не удалён вручную.
-- Одновременно работает один прогон.
+- The specification is a UTF-8 text file. The prototype folder must be new or empty and located outside any Git repository.
+- BATON shows the plan and the commands of the mandatory checks and asks for approval. The prompt is in Russian («Утвердить план? (да/нет)»); answer `да` to approve.
+- Cancel with **Ctrl+C**: BATON stops the process tree of the current call. If the stop is not confirmed, it keeps the lock file `%USERPROFILE%\.baton\run.lock`, prints its path, and refuses to start a new run until you delete the file manually.
+- Only one run at a time.
 
-## Как написать ТЗ
+## How to write a specification
 
-ТЗ — файл Markdown в UTF-8 объёмом около страницы. Опишите поведение программы: что она делает, какие данные принимает и какой результат выдаёт на конкретных примерах «ввод → вывод», какие ошибки и крайние случаи нужно обработать. Стек указывайте при необходимости. Образцы: [Java и Maven](examples/java-delivery-date-spec.md), [Python](examples/python-expense-report-spec.md).
+A specification is a Markdown file in UTF-8, about one page, written in Russian. Describe the program's behavior: what it does, what data it takes, what it outputs on concrete "input → output" examples, and which errors and edge cases must be handled. Name the stack if needed. Samples: [Java and Maven](examples/java-delivery-date-spec.md), [Python](examples/python-expense-report-spec.md).
 
-## Для каких задач подходит
+## What tasks it suits
 
-Небольшое самостоятельное приложение, результат которого проверяется командой, например тестами или сравнением вывода: кредитный калькулятор, отчёт из CSV, анализ логов, валидатор IBAN, конвертер.
+A small self-contained application whose result can be verified by a command, for example tests or output comparison: a loan calculator, a report from CSV, log analysis, an IBAN validator, a converter.
 
-Не подходят: задачи с оценкой только глазами (внешний вид страницы, игры), задачи с ключами, серверами или развёртыванием, доработка существующего проекта.
+Not suitable: tasks judged only by eye (page appearance, games), tasks involving keys, servers or deployment, and changes to an existing project.
 
-## Как использовать результат
+## How to use the result
 
-Прототип с тестами можно встроить в другой проект как отдельный компонент. Чтобы упростить интеграцию, укажите в ТЗ нужный язык, класс, метод, пакет и, если это важно для проекта, требование об отсутствии внешних зависимостей.
+A prototype with tests can be embedded into another project as a separate component. To simplify integration, state in the specification the language, class, method, package and, if it matters for your project, a requirement of no external dependencies.
 
-## Результат и доказательства
+## Results and evidence
 
-Прототип создаётся в указанной папке. Рядом, в папке с именем папки прототипа и суффиксом `.baton` (подпапка `run-` и время запуска; для примера выше — `C:\work\my-prototype.baton\run-...`), сохраняются доказательства прогона:
+The prototype is created in the given folder. Next to it, in a folder named after the prototype folder with the suffix `.baton` (subfolder `run-` plus the start time; for the example above, `C:\work\my-prototype.baton\run-...`), the run evidence is saved:
 
-| Файл | Содержимое |
+| File | Contents |
 | --- | --- |
-| `plan.txt` | утверждённый план и команды проверок |
-| `checks.txt` | результат каждой команды в каждом цикле (код, stdout, stderr) |
-| `reviews\review-cycle-NN.txt` | вердикт и все замечания ревью цикла NN, SHA-256 ТЗ, отпечаток проверенного прототипа |
-| `review.txt` | итоговое ревью |
-| `fingerprint.txt` | SHA-256 отпечаток проверенного дерева прототипа |
-| `report.txt` | итог прогона |
-| `cli-NN-<этап>-<роль>.stdout.txt`, `.stderr.txt`, `cli-failures.txt` | полный вывод CLI при сбое вызова (только при сбое) |
+| `plan.txt` | the approved plan and check commands |
+| `checks.txt` | result of every command in every cycle (code, stdout, stderr) |
+| `reviews\review-cycle-NN.txt` | verdict and all findings of review cycle NN, SHA-256 of the specification, fingerprint of the reviewed prototype |
+| `review.txt` | final review |
+| `fingerprint.txt` | SHA-256 fingerprint of the verified prototype tree |
+| `report.txt` | run summary |
+| `cli-NN-<stage>-<role>.stdout.txt`, `.stderr.txt`, `cli-failures.txt` | full CLI output of a failed call (only on failure) |
 
-Прогон завершается `PASS` только после обязательных проверок и положительного заключения ревью. Исправлений не более двух на весь прогон.
+A run ends with `PASS` only after the mandatory checks pass and the review is positive. At most two fixes per run.
 
-## Ограничения и принятые риски
+## Limitations and accepted risks
 
-- **Права исполнителя.** Claude Code работает в режиме `bypassPermissions`: иначе запись в скрытые папки вроде `.mvn` отклоняется. Граница настроенных запретов: прямые команды `git` (`Bash` и `PowerShell`, в том числе с параметрами до подкоманды) и запись инструментами `Edit` и `Write` в любые папки `.git` (корневую, вложенные, по абсолютному пути). Запрет записи в `.git` проверен одним живым вызовом.
-- **Запись за пределами папки прототипа.** Исполнитель может писать в любые места, доступные пользователю Windows; песочницы по папке прототипа нет. Риск принят.
-- **Обход запрета Git через скрипт.** Запреты действуют на команды и инструменты редактирования, но не на код, который исполнитель запускает сам (скрипт, вызывающий Git). Риск принят.
-- **История ревью.** Проверяется наличие файла `reviews
-eview-cycle-NN.txt` каждого цикла, а не его содержимое: обнуление или подмена файла внешним процессом не обнаруживается.
-- **Полнота вывода при неподтверждённой остановке.** Если потомок процесса CLI удерживает поток открытым, сохранённый снимок вывода может быть неполным и без отметки об этом; замок прогона при этом остаётся.
-- **Исключённый `target`.** Корневая папка `target` исключается из копии и отпечатка; если она окажется ссылкой-junction Windows, это не обнаруживается.
-- **Абсолютный путь инструмента.** Проверка окружения принимает абсолютный путь к исполняемому файлу, в том числе ярлык Microsoft Store; ссылка на отсутствующий `.exe` может пройти предварительную проверку, пробный запуск Python по абсолютному пути не выполняется.
-- **Версия Java.** План не сверяет версию Java с ТЗ; JDK 25 должен быть первым в `PATH`.
+- **Executor permissions.** Claude Code runs in `bypassPermissions` mode; otherwise writes to hidden folders such as `.mvn` are rejected. Configured denials: direct `git` commands (`Bash` and `PowerShell`, including arguments before the subcommand) and writes by the `Edit` and `Write` tools to any `.git` folder (root, nested, or by absolute path). The `.git` write denial was checked with one live call.
+- **Writes outside the prototype folder.** The executor can write anywhere the Windows user can; there is no sandbox limited to the prototype folder. The risk is accepted.
+- **Git denial bypass through a script.** The denials apply to commands and editing tools, not to code the executor runs itself (a script that calls Git). The risk is accepted.
+- **Review history.** Only the presence of each cycle's `reviews\review-cycle-NN.txt` file is checked, not its contents: emptying or replacing the file by an external process is not detected.
+- **Output completeness on an unconfirmed stop.** If a child of a CLI process keeps a stream open, the saved output snapshot may be incomplete and carry no mark saying so; the run lock stays in place.
+- **Excluded `target`.** The root `target` folder is excluded from the copy and the fingerprint; if it is a Windows junction, this is not detected.
+- **Absolute tool path.** The environment check accepts an absolute path to an executable, including a Microsoft Store alias; a link to a missing `.exe` may pass the preliminary check, and Python is not probed when given by absolute path.
+- **Java version.** The plan does not compare the Java version with the specification; JDK 25 must be first in `PATH`.
 
-## Примеры
+## Examples
 
-Два прототипа, созданных БАТОН живыми прогонами (Java + Maven и Python), их доказательства и запись терминала — в каталоге [examples](examples/README.md).
+Two prototypes created by BATON in live runs (Java + Maven and Python), their evidence, and terminal recordings are in [examples](examples/README.md).
+
+## License
+
+[MIT](LICENSE)
