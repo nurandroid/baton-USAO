@@ -10,34 +10,52 @@ BATON (MVP v0.1) takes a specification written in Russian, shows a plan, waits f
 - Codex CLI and Claude Code CLI, signed in through subscriptions (ChatGPT and claude.ai). Paid continuation after a subscription is exhausted must be turned off.
 - The environment must not contain `OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`: if any is set, BATON stops before the first CLI call.
 
+MVP v0.1 supports Windows. Running on macOS, Linux, or in Linux containers is outside the scope of this release.
+
 ## Build
 
+Open PowerShell in the folder that contains `mvnw.cmd` and check that the commands below are available. The first command should report Java 25. Set `JAVA_HOME` to your JDK 25 folder before building.
+
 ```powershell
+java -version
+codex --version
+claude --version
 .\mvnw.cmd verify
 ```
 
-Run it in PowerShell from the project root; `JAVA_HOME` must point to JDK 25.
-
-The build produces `target\baton-0.1.0-SNAPSHOT.jar`. Tests run against stub CLIs and do not spend any subscription.
+After `BUILD SUCCESS`, the program is in `target\baton-0.1.0-SNAPSHOT.jar`. Building and testing do not use your subscription quota.
 
 ## Role settings
 
-Models and reasoning levels of the roles are set in `%USERPROFILE%\.baton\settings.json` or in the file named by the `BATON_SETTINGS` variable. Example: [docs/baton-settings.example.json](docs/baton-settings.example.json).
+Copy the [sample settings](docs/baton-settings.example.json) to `%USERPROFILE%\.baton\settings.json`. Run these commands from the project root. They preserve your existing file if you already have one.
+
+```powershell
+$settingsDir = Join-Path $env:USERPROFILE '.baton'
+$settings = Join-Path $settingsDir 'settings.json'
+New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+if (-not (Test-Path -LiteralPath $settings)) {
+    Copy-Item -LiteralPath '.\docs\baton-settings.example.json' -Destination $settings
+}
+```
+
+Enter a model available through your subscriptions and a reasoning level for each role. The architect plans, the executor writes code, and the reviewer checks the result. If you keep your settings elsewhere, set `BATON_SETTINGS` to the file path.
 
 Optional variables: `BATON_CODEX` and `BATON_CLAUDE` are paths to the CLIs; `BATON_CALL_TIMEOUT_MINUTES` is the timeout of one call (default 30).
 
-## Run
+## First run
+
+For a first run, use the bundled [delivery date calculator specification](examples/java-delivery-date-spec.md). After building, run this command from the project root.
 
 ```powershell
-java -cp "target\baton-0.1.0-SNAPSHOT.jar" baton.Main "C:\work\spec.md" "C:\work\my-prototype"
+java -cp "target\baton-0.1.0-SNAPSHOT.jar" baton.Main ".\examples\java-delivery-date-spec.md" "$env:USERPROFILE\baton-first-prototype"
 ```
 
-Replace `C:\work\spec.md` with the path to your specification file and `C:\work\my-prototype` with the path to a new or empty prototype folder. Keep paths containing spaces in quotes.
+The last two arguments are the specification file and the folder for the result. Replace the specification path for your own task. Choose a new or empty destination outside any Git repository for each run. Keep the quotes around the paths.
 
-- The specification is a UTF-8 text file. The prototype folder must be new or empty and located outside any Git repository.
-- BATON shows the plan and the commands of the mandatory checks and asks for approval. The prompt is in Russian («Утвердить план? (да/нет)»); answer `да` to approve.
-- Cancel with **Ctrl+C**: BATON stops the process tree of the current call. If the stop is not confirmed, it keeps the lock file `%USERPROFILE%\.baton\run.lock`, prints its path, and refuses to start a new run until you delete the file manually.
-- Only one run at a time.
+1. Check the proposed plan and test commands. At «Утвердить план? (да/нет)», enter `да` (yes) to start. If the plan needs changes, enter `нет` (no) and update your specification before starting a new run.
+2. Wait for the result. `PASS` means the commands in the plan passed and the reviewer approved the result. Open the README in the prototype folder and follow its instructions to run the prototype. If BATON stops, read the reason in the terminal.
+
+Press **Ctrl+C** to cancel. If BATON leaves the lock file `%USERPROFILE%\.baton\run.lock`, first make sure the processes from that run have stopped. Then remove the lock to start again. BATON allows one run at a time.
 
 ## How to write a specification
 
@@ -55,7 +73,7 @@ A prototype with tests can be embedded into another project as a separate compon
 
 ## Results and evidence
 
-The prototype is created in the given folder. Next to it, in a folder named after the prototype folder with the suffix `.baton` (subfolder `run-` plus the start time; for the example above, `C:\work\my-prototype.baton\run-...`), the run evidence is saved:
+BATON creates the prototype in the destination folder. Its logs are next to it in a folder with the `.baton` suffix. For the example above, look in `%USERPROFILE%\baton-first-prototype.baton\run-...`. Start with `report.txt` for the outcome and `checks.txt` for the commands that actually ran.
 
 | File | Contents |
 | --- | --- |
