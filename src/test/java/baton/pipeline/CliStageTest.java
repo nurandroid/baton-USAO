@@ -71,10 +71,11 @@ class CliStageTest {
         Integrations in = failing("preflight", new IOException("CLI не должен вызываться"));
 
         assertEquals(1, run(in));
-        assertTrue(sim.output().contains(git.toString()), sim.output());
-        assertFalse(sim.output().contains("[LOCK]"), sim.output());
-        assertTrue(sim.log.isEmpty(), sim.log.toString());
-        assertFalse(Files.exists(lock));
+        assertGitRejection(git);
+        try (var entries = Files.list(repo)) {
+            assertEquals(worktree ? List.of(".git", "empty") : List.of(".git"),
+                    entries.map(path -> path.getFileName().toString()).sorted().toList());
+        }
         if (worktree) {
             try (var entries = Files.list(work)) {
                 assertEquals(0, entries.count());
@@ -99,13 +100,26 @@ class CliStageTest {
         try {
             work = junction.resolve("proto");
             assertEquals(1, run(failing("preflight", new IOException("CLI не должен вызываться"))));
-            assertTrue(sim.output().contains(git.toString()), sim.output());
-            assertFalse(sim.output().contains("[LOCK]"), sim.output());
-            assertTrue(sim.log.isEmpty(), sim.log.toString());
-            assertFalse(Files.exists(subdirectory.resolve("proto")));
+            assertGitRejection(git);
+            try (var entries = Files.list(subdirectory)) {
+                assertEquals(0, entries.count());
+            }
         } finally {
             Files.delete(junction);
         }
+    }
+
+    private void assertGitRejection(Path git) throws IOException {
+        String output = sim.output();
+        String reason = ": целевая папка внутри Git-репозитория: ";
+        String diagnostic = output.lines()
+                .filter(line -> line.startsWith("ОСТАНОВКА на этапе INTAKE ") && line.contains(reason))
+                .findFirst().orElseThrow(() -> new AssertionError(output));
+        Path reported = Path.of(diagnostic.substring(diagnostic.indexOf(reason) + reason.length()));
+        assertEquals(git.toRealPath(), reported.toRealPath(), output);
+        assertFalse(output.contains("[LOCK]") || output.contains("[CLI]"), output);
+        assertTrue(sim.log.isEmpty(), sim.log.toString());
+        assertFalse(Files.exists(lock));
     }
 
     /** Заменяет одну роль исключением; прочие роли — имитации Sim. */

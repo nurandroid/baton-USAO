@@ -7,7 +7,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import baton.proc.ProcessResult.Outcome;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -107,11 +110,57 @@ class ProcessRunnerTest {
 
     @Test
     void quickParentExitDoesNotConfirmDescendantsAndTheyAreStopped() {
-        ProcessResult r = runner.run(req(Duration.ofSeconds(30), null, "spawn", "exit"), null);
+        ProcessRequest request = req(Duration.ofSeconds(30), null, "spawn", "exit");
+        boolean windows = System.getProperty("os.name").toLowerCase(Locale.ROOT).startsWith("windows");
+        ProcessResult r = windows ? runWithWindowsStopDiagnostics(request) : runner.run(request, null);
         assertEquals(Outcome.EXITED, r.outcome());
         assertEquals(0, r.exitCode());
         assertTrue(r.terminationConfirmed(), r.toString());
         assertFalse(alive(grandchildPid(r)), "живой потомок после выхода родителя должен быть остановлен");
+    }
+
+    private static ProcessResult runWithWindowsStopDiagnostics(ProcessRequest request) {
+        var pids = new LinkedHashSet<Long>();
+        var diagnostics = new ArrayList<String>();
+        TreeKiller platform = TreeKiller.platform(diagnostics::add);
+        ProcessRunner observed = new ProcessRunner(handles -> {
+            for (ProcessHandle handle : handles) {
+                pids.add(handle.pid());
+                diagnostics.add(describeWindowsProcess("before-stop", handle));
+            }
+            try {
+                platform.kill(handles);
+            } finally {
+                handles.forEach(handle -> diagnostics.add(describeWindowsProcess("after-stop", handle)));
+            }
+        }, Duration.ofSeconds(10));
+        ProcessResult result = observed.run(request, null);
+        diagnostics.forEach(line -> System.out.println("[windows-stop] " + line));
+        result.stdout().lines().filter(line -> line.matches("(?:parent|grandchild)=\\d+")).forEach(line -> {
+            System.out.println("[windows-stop] " + line);
+            pids.add(Long.parseLong(line.substring(line.indexOf('=') + 1)));
+        });
+        System.out.printf("[windows-stop] confirmed=%s survivors=%s%n",
+                result.terminationConfirmed(), result.survivors());
+        pids.addAll(result.survivors());
+        for (long pid : pids) {
+            String state = ProcessHandle.of(pid).map(handle -> describeWindowsProcess("after-confirm", handle))
+                    .orElse("after-confirm pid=" + pid + " absent");
+            System.out.println("[windows-stop] " + state);
+        }
+        return result;
+    }
+
+    private static String describeWindowsProcess(String phase, ProcessHandle handle) {
+        try {
+            ProcessHandle.Info info = handle.info();
+            return "%s pid=%d parent=%s image=%s start=%s alive=%s".formatted(phase, handle.pid(),
+                    handle.parent().map(parent -> Long.toString(parent.pid())).orElse("?"),
+                    info.command().map(command -> Path.of(command).getFileName().toString()).orElse("?"),
+                    info.startInstant().map(Object::toString).orElse("?"), handle.isAlive());
+        } catch (RuntimeException e) {
+            return "%s pid=%d snapshot-unavailable=%s".formatted(phase, handle.pid(), e.getClass().getSimpleName());
+        }
     }
 
     @Test

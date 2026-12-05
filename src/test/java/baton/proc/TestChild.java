@@ -49,6 +49,9 @@ public final class TestChild {
                 String java = ProcessHandle.current().info().command().orElseThrow();
                 String classes = Path.of(TestChild.class.getProtectionDomain().getCodeSource()
                         .getLocation().toURI()).toString();
+                if (args[1].equals("exit")) {
+                    out.println("parent=" + ProcessHandle.current().pid());
+                }
                 Process grandchild = new ProcessBuilder(java, "-cp", classes, TestChild.class.getName(),
                         "sleep", "60000").inheritIO().start();
                 out.println("grandchild=" + grandchild.pid());
