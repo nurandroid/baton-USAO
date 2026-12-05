@@ -24,6 +24,7 @@ import java.util.Optional;
  */
 public final class CommandChecks implements Integrations.Checks {
 
+    private static final System.Logger LOG = System.getLogger(CommandChecks.class.getName());
     private static final int TAIL = 4000;
 
     private final ProcessRunner runner;
@@ -94,8 +95,8 @@ public final class CommandChecks implements Integrations.Checks {
             }
             return results;
         } finally {
-            if (!keep) {
-                TreeCopy.deleteRecursively(copy);
+            if (!keep && !TreeCopy.deleteRecursively(copy)) {
+                LOG.log(System.Logger.Level.WARNING, "Не удалось очистить временную копию: {0}", copy);
             }
         }
     }

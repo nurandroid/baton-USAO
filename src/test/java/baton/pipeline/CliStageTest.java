@@ -3,6 +3,7 @@ package baton.pipeline;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import baton.pipeline.Integrations.AgentOutcome;
 import baton.pipeline.Integrations.Cancelled;
@@ -19,6 +20,8 @@ import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -51,6 +54,58 @@ class CliStageTest {
 
     int run(Integrations in) {
         return run(in, Sim.answer("да\n"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void targetInsideGitRepositoryIsRejectedBeforeLockAndCli(boolean worktree) throws IOException {
+        Path repo = Files.createDirectory(tmp.resolve("repo"));
+        Path git = repo.resolve(".git");
+        if (worktree) {
+            Files.writeString(git, "gitdir: ../main/.git/worktrees/linked\n");
+            work = Files.createDirectory(repo.resolve("empty"));
+        } else {
+            Files.createDirectory(git);
+            work = repo.resolve("missing-parent/proto");
+        }
+        Integrations in = failing("preflight", new IOException("CLI не должен вызываться"));
+
+        assertEquals(1, run(in));
+        assertTrue(sim.output().contains(git.toString()), sim.output());
+        assertFalse(sim.output().contains("[LOCK]"), sim.output());
+        assertTrue(sim.log.isEmpty(), sim.log.toString());
+        assertFalse(Files.exists(lock));
+        if (worktree) {
+            try (var entries = Files.list(work)) {
+                assertEquals(0, entries.count());
+            }
+        } else {
+            assertFalse(Files.exists(work.getParent()));
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void targetBelowJunctionIntoGitRepositoryIsRejected() throws Exception {
+        Path repo = Files.createDirectory(tmp.resolve("repo"));
+        Path git = Files.createDirectory(repo.resolve(".git"));
+        Path subdirectory = Files.createDirectory(repo.resolve("subdirectory"));
+        Path junction = tmp.resolve("junction");
+        Process process = new ProcessBuilder("cmd.exe", "/c", "mklink", "/J",
+                junction.toString(), subdirectory.toString())
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        assumeTrue(process.waitFor() == 0, "junction не создана");
+
+        try {
+            work = junction.resolve("proto");
+            assertEquals(1, run(failing("preflight", new IOException("CLI не должен вызываться"))));
+            assertTrue(sim.output().contains(git.toString()), sim.output());
+            assertFalse(sim.output().contains("[LOCK]"), sim.output());
+            assertTrue(sim.log.isEmpty(), sim.log.toString());
+            assertFalse(Files.exists(subdirectory.resolve("proto")));
+        } finally {
+            Files.delete(junction);
+        }
     }
 
     /** Заменяет одну роль исключением; прочие роли — имитации Sim. */

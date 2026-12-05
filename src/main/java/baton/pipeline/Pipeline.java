@@ -28,7 +28,10 @@ import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.EnumSet;
@@ -170,6 +173,11 @@ public final class Pipeline {
         stage(Stage.INTAKE);
         String spec = readSpec(specFile);
         requireNewOrEmpty(dir);
+        try {
+            requireOutsideGitRepository(dir);
+        } catch (IOException e) {
+            throw new Stop(Stage.INTAKE, e.getMessage());
+        }
 
         stage(Stage.LOCK);
         acquireLock(dir);
@@ -403,6 +411,38 @@ public final class Pipeline {
         if (!empty) {
             throw new Stop(Stage.INTAKE, "папка не пуста, запуск отклонён: " + dir);
         }
+    }
+
+    static void requireOutsideGitRepository(Path dir) throws IOException {
+        for (Path path = dir.toAbsolutePath().normalize(); path != null; path = path.getParent()) {
+            rejectGitMarker(path);
+            // Ссылка или junction могут вести внутрь репозитория по другому пути.
+            Path real;
+            try {
+                real = path.toRealPath();
+            } catch (NoSuchFileException e) {
+                continue;
+            } catch (IOException e) {
+                throw new IOException("не удалось проверить путь " + path + ": " + e.getMessage(), e);
+            }
+            if (!real.equals(path)) {
+                for (Path parent = real; parent != null; parent = parent.getParent()) {
+                    rejectGitMarker(parent);
+                }
+            }
+        }
+    }
+
+    private static void rejectGitMarker(Path dir) throws IOException {
+        Path marker = dir.resolve(".git");
+        try {
+            Files.readAttributes(marker, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException e) {
+            return;
+        } catch (IOException e) {
+            throw new IOException("не удалось проверить путь " + marker + ": " + e.getMessage(), e);
+        }
+        throw new IOException("целевая папка внутри Git-репозитория: " + marker);
     }
 
     private void awaitApproval() {

@@ -174,7 +174,10 @@ public final class DiskEvidenceStore implements Integrations.EvidenceStore, Chec
     public synchronized Path runFolder(Path prototype) throws IOException {
         if (runFolder == null) {
             Path abs = prototype.toAbsolutePath().normalize();
+            // Main может сохранить console.txt даже после отказа на этапе INTAKE.
+            Pipeline.requireOutsideGitRepository(abs);
             Path base = abs.resolveSibling(abs.getFileName() + ".baton");
+            Pipeline.requireOutsideGitRepository(base);
             Files.createDirectories(base);
             String stamp = "run-" + STAMP.format(clock.instant());
             for (int i = 0; ; i++) {

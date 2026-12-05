@@ -3,6 +3,7 @@ package baton;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import baton.pipeline.BatonCli;
 import baton.proc.RunLock;
@@ -11,8 +12,11 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 class MainTest {
@@ -56,6 +60,58 @@ class MainTest {
         assertFalse(output().contains("sk-секрет"));
         assertFalse(Files.exists(lock), "замок снят");
         assertFalse(Files.exists(tmp.resolve("proto")));
+    }
+
+    @Test
+    void gitRepositoryIsUntouchedEvenWhenCreatingEarlyConsoleCopy() throws Exception {
+        Path spec = Files.writeString(tmp.resolve("tz.md"), "ТЗ");
+        Path repo = Files.createDirectory(tmp.resolve("repo"));
+        Path git = Files.createDirectory(repo.resolve(".git"));
+        Path parent = repo.resolve("missing-parent");
+        Path lock = tmp.resolve("run.lock");
+
+        int code = Main.run(new String[] {spec.toString(), parent.resolve("proto").toString()}, out, lock, Map.of());
+
+        assertEquals(1, code);
+        assertTrue(output().contains(git.toString()), output());
+        assertFalse(output().contains("[LOCK]"), output());
+        assertFalse(Files.exists(lock));
+        assertFalse(Files.exists(parent), "console.txt не должен создавать каталоги в репозитории");
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void earlyConsoleCopyDoesNotFollowEvidenceJunctionIntoGitRepository() throws Exception {
+        Path spec = tmp.resolve("missing.md");
+        Path proto = tmp.resolve("proto");
+        Path lock = tmp.resolve("run.lock");
+        Path repo = Files.createDirectory(tmp.resolve("repo"));
+        Files.createDirectory(repo.resolve(".git"));
+        Path logs = Files.createDirectory(repo.resolve("logs"));
+        Path junction = tmp.resolve("proto.baton");
+        Path cliMarker = tmp.resolve("cli-started");
+        Path cli = Files.writeString(tmp.resolve("stub.cmd"),
+                "@echo off\r\necho ran> \"" + cliMarker + "\"\r\nexit /b 0\r\n");
+        Map<String, String> env = Map.of("BATON_CODEX", cli.toString(), "BATON_CLAUDE", cli.toString(),
+                "BATON_SETTINGS", settingsFile());
+        Process process = new ProcessBuilder("cmd.exe", "/d", "/c", "mklink", "/J",
+                junction.toString(), logs.toString())
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        assumeTrue(process.waitFor() == 0, "junction не создана");
+
+        try {
+            assertEquals(1, Main.run(new String[] {spec.toString(), proto.toString()}, out, lock, env));
+            assertTrue(output().contains("ТЗ недоступно: " + spec), output());
+            assertFalse(output().contains("[LOCK]") || output().contains("[CLI]"), output());
+            assertFalse(Files.exists(cliMarker));
+            assertFalse(Files.exists(lock));
+            assertFalse(Files.exists(proto));
+            try (var entries = Files.walk(logs)) {
+                assertEquals(List.of(), entries.filter(path -> !path.equals(logs)).map(logs::relativize).toList());
+            }
+        } finally {
+            Files.delete(junction);
+        }
     }
 
     @Test

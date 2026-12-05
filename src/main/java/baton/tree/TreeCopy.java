@@ -1,9 +1,13 @@
 package baton.tree;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.stream.Stream;
 
 /** Копирование проверенного дерева (обычные файлы и каталоги, включая пустые). */
@@ -21,7 +25,7 @@ public final class TreeCopy {
         try (Stream<Path> children = Files.list(source)) {
             for (Path child : (Iterable<Path>) children::iterator) {
                 Path dest = target.resolve(child.getFileName().toString());
-                if (Files.isDirectory(child, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
                     if (TreeSnapshot.isGenerated(root.relativize(child).toString())) {
                         continue; // каталог сборки не переносится: проверка соберёт его заново
                     }
@@ -36,14 +40,20 @@ public final class TreeCopy {
     /** Рекурсивное удаление; ошибки отдельных элементов не прерывают обход. */
     public static boolean deleteRecursively(Path root) {
         boolean ok = true;
-        if (Files.isDirectory(root, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-            try (Stream<Path> children = Files.list(root)) {
-                for (Path child : (Iterable<Path>) children::iterator) {
-                    ok &= deleteRecursively(child);
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(root, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            // Windows junction может одновременно быть каталогом и особым элементом.
+            if (attrs.isDirectory() && !attrs.isSymbolicLink() && !attrs.isOther()) {
+                try (Stream<Path> children = Files.list(root)) {
+                    for (Path child : (Iterable<Path>) children::iterator) {
+                        ok &= deleteRecursively(child);
+                    }
                 }
-            } catch (IOException e) {
-                ok = false;
             }
+        } catch (NoSuchFileException e) {
+            return true;
+        } catch (IOException | UncheckedIOException e) {
+            return false;
         }
         try {
             Files.deleteIfExists(root);
